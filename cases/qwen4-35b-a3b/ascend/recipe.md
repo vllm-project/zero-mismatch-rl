@@ -80,3 +80,25 @@ improvement to any single change.
   [`q4_tp_pairwise.py`](https://github.com/wangx700/vllm/blob/4bd9008afc758b21fca755590368da055a578e21/q4_tp_pairwise.py) and [`q4_phase_gdn.py`](https://github.com/wangx700/vllm-ascend/blob/7f70843d389a2d86b295c8291a33157d09951396/q4_phase_gdn.py).
   Recheck both boundaries after a real optimizer update. Equal forward
   scores alone cannot certify the backward pass.
+
+## Fixed-length rollout benchmark
+
+Run the three implementations separately on the same host during one
+boot. Use one BF16 replica with tensor parallelism 4, up to 64 sequences,
+8,192 batched tokens, chunked prefill, prefix caching off and
+`FULL_DECODE_ONLY` graphs. Keep the server command identical across runs.
+
+For each [workload](README.md#fixed-length-rollout-time), use
+`vllm bench serve` with the OpenAI completions endpoint and a
+`timed_trace` input. Set both `--num-prompts` and `--max-concurrency` to
+the listed concurrency. Use one warmup, seed 42, temperature 1, top-p 1,
+`--logprobs 0` and `--ignore-eos`. Set the target generation length in
+the trace. Check the ordered input hashes against both controls before
+comparing durations.
+
+The original benchmark result files recorded zero failures across all
+15 batches. Every request reached its specified input and output length.
+The reported value is the client-side batch `duration`, including prefill
+and decode. One batch per configuration gives no estimate of run-to-run
+variance. These data measure serving time only. The original traces and
+control builds are not bundled with the case.
