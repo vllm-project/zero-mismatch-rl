@@ -50,22 +50,22 @@ attributed to a single optimization.
 ## Fixed-length rollout time
 
 A separate four-device [serving benchmark](recipe.md#fixed-length-rollout-benchmark)
-compared align6645 with the original image (align0000) and a second,
-optimized native control (align0010). At concurrency 64, the increase
+compared align6645 with the original image (align0000).
+At concurrency 64, the increase
 over the original image was 1.93% for 1K → 2K and 16.78% for 8K → 1K.
 
-| Input → output | Concurrency | align0000 (s) | align0010 (s) | align6645 (s) | vs. 0000 | vs. 0010 |
-|---|---:|---:|---:|---:|---:|---:|
-| 1K → 2K | 32 | 29.942 | 29.895 | 30.990 | +3.50% | +3.66% |
-| 1K → 2K | 64 | 37.199 | 37.115 | 37.919 | +1.93% | +2.17% |
-| 8K → 1K | 1 | 10.797 | 10.749 | 11.882 | +10.05% | +10.54% |
-| 8K → 1K | 32 | 21.761 | 21.771 | 24.972 | +14.75% | +14.71% |
-| 8K → 1K | 64 | 32.172 | 32.094 | 37.570 | +16.78% | +17.06% |
+| Input → output | Concurrency | align0000 (s) | align6645 (s) | Relative change |
+|---|---:|---:|---:|---:|
+| 1K → 2K | 32 | 29.942 | 30.990 | +3.50% |
+| 1K → 2K | 64 | 37.199 | 37.919 | +1.93% |
+| 8K → 1K | 1 | 10.797 | 11.882 | +10.05% |
+| 8K → 1K | 32 | 21.761 | 24.972 | +14.75% |
+| 8K → 1K | 64 | 32.172 | 37.570 | +16.78% |
 
 Each time is the wall time of one measured batch after warmup. Each
 request used the indicated token counts (1K = 1,024). Batch size equaled
-concurrency. The last two columns use unrounded durations and report
-100 × (align6645 / control − 1). Positive values mean a slower batch.
+concurrency. Relative change uses unrounded durations and equals
+100 × (align6645 / align0000 − 1). Positive values mean a slower batch.
 These fixed workloads use a single rollout replica. The online comparison
 above uses two replicas, variable outputs and a different control.
 

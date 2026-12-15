@@ -83,7 +83,7 @@ improvement to any single change.
 
 ## Fixed-length rollout benchmark
 
-Run the three implementations separately on the same host during one
+Run align0000 and align6645 separately on the same host during one
 boot. Use one BF16 replica with tensor parallelism 4, up to 64 sequences,
 8,192 batched tokens, chunked prefill, prefix caching off and
 `FULL_DECODE_ONLY` graphs. Keep the server command identical across runs.
@@ -93,12 +93,12 @@ For each [workload](README.md#fixed-length-rollout-time), use
 `timed_trace` input. Set both `--num-prompts` and `--max-concurrency` to
 the listed concurrency. Use one warmup, seed 42, temperature 1, top-p 1,
 `--logprobs 0` and `--ignore-eos`. Set the target generation length in
-the trace. Check the ordered input hashes against both controls before
+the trace. Check the ordered input hashes against align0000 before
 comparing durations.
 
 The original benchmark result files recorded zero failures across all
-15 batches. Every request reached its specified input and output length.
+10 batches. Every request reached its specified input and output length.
 The reported value is the client-side batch `duration`, including prefill
 and decode. One batch per configuration gives no estimate of run-to-run
 variance. These data measure serving time only. The original traces and
-control builds are not bundled with the case.
+baseline build are not bundled with the case.
