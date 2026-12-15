@@ -2,6 +2,8 @@
 
 Zero-mismatch RL for [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (30 Gated DeltaNet layers, 10 Qwen Sparse Attention layers with NVFP4 KV cache and FP8 indexer, 256-expert top-8 MoE, 4-stream gated residuals / HyperConnections, 41 GB host-memory N-gram embeddings, and MTP-3): the vLLM rollout engine and the mLite trainer produce bit-identical token log-probs with all serving optimizations enabled.
 
+See also the [Ascend case with verl and FSDPTurbo](ascend/README.md) for a separate 50-step DAPO experiment and two token-level checks.
+
 ## Status
 
 | Item | Value |
