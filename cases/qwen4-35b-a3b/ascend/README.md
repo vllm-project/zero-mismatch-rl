@@ -35,24 +35,17 @@ positive gradient norm at all 50 updates and sampled weight checks across
 eight inference processes for 51 policy versions, including initialization.
 These observations do not establish gradient parity or full weight equality.
 
-## Online training cost
+## Rollout time
 
-| Mean seconds per update | Native with R3 | align6645 |
-|---|---:|---:|
-| Rollout | 34.908 | 33.391 |
-| Old-policy scoring | 11.630 | 11.060 |
-| Actor update | 126.533 | 120.924 |
-| Weight publication | 13.284 | 14.657 |
-| Training step | 210.028 | 202.355 |
+| Metric | Native with R3 | align6645 | Relative change |
+|---|---:|---:|---:|
+| Mean rollout time (seconds per update) | 34.908 | 33.391 | −4.35% |
 
-These are arithmetic means over steps 2–50, including checkpoint saves
-and excluding evaluation. The selected phases do not cover the whole step.
-Prompt batches matched by hash, but each run sampled independently.
-The same window contained 6,335,036 valid response tokens for native
-and 6,221,900 for align6645. Native used route replay and prefix caching.
-The aligned run disabled prefix caching. The 3.65% lower step time is a
-comparison of two online recipes. An isolated batch-invariance cost
-cannot be inferred from these runs.
+The table averages `timing_s/gen` over updates 2–50. Both runs used
+the same prompt batches but sampled responses independently. Native
+used route replay and prefix caching. The aligned run disabled prefix
+caching. The observed difference covers both recipes and cannot be
+attributed to a single optimization.
 
 ## Data provenance and limits
 
@@ -60,8 +53,7 @@ The source is the original 50-update DAPO experiment, snapshot
 `1ae6be46e9c9105282f92ec4ba609464d238942b` for the aligned arm.
 The [dataset revision and source pins](recipe.md) identify the inputs.
 Counts come from the score audit's `old_bad`, `update_bad` and respective
-token totals. Timings come from the trainer's `timing_s` metrics. Weight
-checks come from the policy publication audit.
+token totals. Weight checks come from the policy publication audit.
 
 Only aggregate results are included. The training data, prompts,
 trajectories, per-update logs and raw tensors are outside this submission.
