@@ -6,6 +6,7 @@ import functools
 import time
 
 import torch
+from vllm import envs
 
 import vllm.envs as envs
 from vllm import _custom_ops as ops
@@ -442,6 +443,15 @@ class SparseIndexerTopk(torch.nn.Module):
         writes indices relative to the row start (int32, -1 fill for rows
         shorter than topk_tokens)."""
         num_rows = logits.shape[0]
+        if envs.VLLM_BATCH_INVARIANT and logits.is_cuda:
+            if (not envs.VLLM_BI_CROSS_ARCH) and _HAS_DEEP_SELECT_C and torch.cuda.get_device_capability()[0] >= 10 and row_starts is None and is_deep_select_supported(logits, topk_tokens):
+                deep_select_topk(logits, topk_tokens, end=row_ends, output_idx=topk_indices, mask_out_of_range=True)
+                return
+            from vllm.model_executor.kernels.batch_invariant import top_k_per_row_prefill_index_order
+            rs = torch.zeros_like(row_ends) if row_starts is None else row_starts
+            lg = logits if logits.dtype == torch.float32 else logits.float()
+            top_k_per_row_prefill_index_order(lg, rs, row_ends, topk_indices, num_rows, lg.stride(0), lg.stride(1), topk_tokens)
+            return
         backend = self.resolve_prefill_backend(logits, topk_tokens, row_starts)
         if backend == "flashinfer_gvr2":
             logger.info_once("Sparse indexer prefill top-k backend: flashinfer_gvr2")
@@ -538,6 +548,15 @@ class SparseIndexerTopk(torch.nn.Module):
         """Run the resolved decode top-k implementation, writing into
         topk_indices (int32, -1 fill for rows shorter than topk_tokens).
         """
+        if envs.VLLM_BATCH_INVARIANT and logits.is_cuda:
+            row_ends = self._row_ends(seq_lens, next_n, logits.shape[0]).contiguous()
+            if (not envs.VLLM_BI_CROSS_ARCH) and _HAS_DEEP_SELECT_C and torch.cuda.get_device_capability()[0] >= 10 and is_deep_select_supported(logits, topk_tokens):
+                deep_select_topk(logits, topk_tokens, end=row_ends, output_idx=topk_indices, mask_out_of_range=True)
+                return
+            from vllm.model_executor.kernels.batch_invariant import top_k_per_row_prefill_index_order
+            lg = logits if logits.dtype == torch.float32 else logits.float()
+            top_k_per_row_prefill_index_order(lg, torch.zeros_like(row_ends), row_ends, topk_indices, logits.shape[0], lg.stride(0), lg.stride(1), topk_tokens)
+            return
         backend = self.resolve_backend(logits, topk_tokens, logits.shape[0])
         logger.info_once("Sparse indexer decode top-k backend: %s", backend)
         if backend == "deep_select":

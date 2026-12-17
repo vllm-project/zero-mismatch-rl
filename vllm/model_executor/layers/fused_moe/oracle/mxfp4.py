@@ -189,6 +189,7 @@ class Mxfp4MoeBackend(Enum):
     EMULATION = "EMULATION"
     # Humming
     HUMMING = "HUMMING"
+    BLOCK32_XARCH_MXFP4 = "BLOCK32_XARCH_MXFP4"
     # FlashInfer MoE-EP megakernels: routing outside, dispatch/GEMMs/combine fused.
     FLASHINFER_MOE_EP_CUTEDSL = "FLASHINFER_MOE_EP_CUTEDSL"
     FLASHINFER_MOE_EP_DEEP_GEMM = "FLASHINFER_MOE_EP_DEEP_GEMM"
@@ -285,6 +286,12 @@ def backend_to_kernel_cls(
 
         return [UnfusedOAITritonExperts]
 
+    elif backend == Mxfp4MoeBackend.BLOCK32_XARCH_MXFP4:
+        from vllm.model_executor.layers.fused_moe.experts.block32_mxfp4_moe import (
+            Block32Mxfp4GroupedExperts,
+        )
+
+        return [Block32Mxfp4GroupedExperts]
     elif backend == Mxfp4MoeBackend.HUMMING:
         from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
             BatchedHummingGroupedExperts,
@@ -462,7 +469,15 @@ def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
             _AVAILABLE_BACKENDS.index(Mxfp4MoeBackend.BATCHED_MARLIN) + 1,
             Mxfp4MoeBackend.TRITON,
         )
-    return prioritize_humming(_AVAILABLE_BACKENDS)
+    res = prioritize_humming(_AVAILABLE_BACKENDS)
+    if envs.VLLM_BATCH_INVARIANT:
+        if envs.VLLM_BI_CROSS_ARCH or getattr(envs, 'VLLM_BI_MXFP8_GEMM', '') == 'k32':
+            return [Mxfp4MoeBackend.BLOCK32_XARCH_MXFP4] + res
+        if Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8 in res:
+            idx = res.index(Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8) + 1
+            return res[:idx] + [Mxfp4MoeBackend.BLOCK32_XARCH_MXFP4] + res[idx:]
+        return [Mxfp4MoeBackend.BLOCK32_XARCH_MXFP4] + res
+    return res
 
 
 def _get_priority_backends() -> list[Mxfp4MoeBackend]:
@@ -489,6 +504,14 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
         Mxfp4MoeBackend.BATCHED_MARLIN,
         Mxfp4MoeBackend.HUMMING,
     ]
+    if envs.VLLM_BATCH_INVARIANT:
+        _pri = prioritize_humming(_AVAILABLE_BACKENDS)
+        if envs.VLLM_BI_CROSS_ARCH or getattr(envs, 'VLLM_BI_MXFP8_GEMM', '') == 'k32':
+            return [Mxfp4MoeBackend.BLOCK32_XARCH_MXFP4] + _pri
+        if Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8 in _pri:
+            idx = _pri.index(Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8) + 1
+            return _pri[:idx] + [Mxfp4MoeBackend.BLOCK32_XARCH_MXFP4] + _pri[idx:]
+        return [Mxfp4MoeBackend.BLOCK32_XARCH_MXFP4] + _pri
     return prioritize_humming(_AVAILABLE_BACKENDS)
 
 
@@ -1619,7 +1642,7 @@ def convert_weight_to_mxfp4_moe_kernel_format(
 
         is_gfx1250 = on_gfx1250()
 
-    if mxfp4_backend in B12X_BACKENDS:
+    if mxfp4_backend in B12X_BACKENDS or mxfp4_backend == Mxfp4MoeBackend.BLOCK32_XARCH_MXFP4:
         return (
             w13_weight.data,
             w2_weight.data,
@@ -2220,6 +2243,7 @@ def make_mxfp4_moe_quant_config(
         )
     elif mxfp4_backend in (
         Mxfp4MoeBackend.B12X_MXFP4_BF16,
+        Mxfp4MoeBackend.BLOCK32_XARCH_MXFP4,
         Mxfp4MoeBackend.MARLIN,
         Mxfp4MoeBackend.BATCHED_MARLIN,
         Mxfp4MoeBackend.TRITON,

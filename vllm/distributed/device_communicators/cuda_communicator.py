@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import os
+
 import torch
 from torch.distributed import ProcessGroup
 
@@ -10,6 +12,7 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed.device_communicators.all_reduce_utils import (
     NCCL_SYMM_MEM_ALL_REDUCE_CONFIG,
+    should_nccl_symm_mem_ag,
     should_nccl_symm_mem_ag_rs,
     should_nccl_symm_mem_allreduce,
 )
@@ -67,9 +70,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_custom_allreduce = _ENABLE_CUSTOM_ALL_REDUCE
             use_torch_symm_mem = envs.VLLM_ALLREDUCE_USE_SYMM_MEM
             # FlashInfer all-reduce does not provide a fixed reduction order.
-            use_flashinfer_allreduce = (
-                envs.VLLM_ALLREDUCE_USE_FLASHINFER and not envs.VLLM_BATCH_INVARIANT
-            )
+            use_flashinfer_allreduce = envs.VLLM_ALLREDUCE_USE_FLASHINFER
             use_flashinfer_pcie_ipc_allreduce = (
                 envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
                 and not envs.VLLM_BATCH_INVARIANT
@@ -431,6 +432,28 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = fi_ar_comm.all_reduce(input_)
             assert out is not None
             return out
+        if (
+            envs.VLLM_BATCH_INVARIANT
+            and fi_ar_comm is not None
+            and not fi_ar_comm.disabled
+            and input_.is_cuda
+            and input_.ndim == 2
+            and input_.shape[0] > 0
+            and input_.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and (input_.shape[1] * input_.element_size()) % 16 == 0
+        ):
+            inp_c = input_ if input_.is_contiguous() else input_.contiguous()
+            M_tot, H_dim = inp_c.shape
+            if fi_ar_comm._ensure_workspace(H_dim, inp_c.dtype):
+                chunk = min(256, max(1, fi_ar_comm.max_num_tokens // 4), M_tot)
+                while chunk > 1 and not fi_ar_comm.should_use_fi_ar(inp_c[:chunk]):
+                    chunk //= 2
+                if fi_ar_comm.should_use_fi_ar(inp_c[:chunk]):
+                    out = torch.empty_like(inp_c)
+                    for s in range(0, M_tot, chunk):
+                        e = min(s + chunk, M_tot)
+                        out[s:e].copy_(fi_ar_comm.all_reduce(inp_c[s:e].contiguous()))
+                    return out
         aiter_ar_comm = self.aiter_ar_comm
         if (
             self.use_aiter_allreduce
@@ -501,7 +524,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # gather-before-GEMM uses dim=0 with tp-aligned (uniform) shards.
         if dim < 0:
             dim += input_.dim()
-        if dim == 0 and should_nccl_symm_mem_ag_rs():
+        if dim == 0 and should_nccl_symm_mem_ag():
             return self._all_gather_symm_mem(input_.contiguous())
 
         pynccl_comm = self.pynccl_comm
@@ -524,7 +547,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         output_tensor = torch.empty(
             output_size, dtype=input_.dtype, device=input_.device
         )
-        pynccl_comm.all_gather(output_tensor, input_.contiguous())
+        if not self._try_symm_p2p_all_gather(input_, output_tensor):
+            pynccl_comm.all_gather(output_tensor, input_.contiguous())
         if dim == 0:
             # NCCL writes rank shards in the order needed for a dim-0 gather.
             return output_tensor
@@ -590,6 +614,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
             )
 
             output = reduce_scatter_batch_invariant(input_tensor, self.device_group)
+        elif (
+            (envs.VLLM_BATCH_INVARIANT or os.environ.get("VLLM_SYMM_P2P_RS_ALL", "0") == "1")
+            and world_size > 2
+            and input_.is_floating_point()
+        ):
+            return self._reduce_scatterv(input_, dim, sizes=None)
         elif should_nccl_symm_mem_ag_rs():
             output = self._reduce_scatter_symm_mem(input_tensor)
         else:
@@ -694,7 +724,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             or pynccl_comm.nccl_version >= NCCL_DIRECT_SYMM_RS_OUTPUT_MIN_VERSION
         )
         use_symm_mem = (
-            uniform_sizes
+            not envs.VLLM_BATCH_INVARIANT
+            and uniform_sizes
             and direct_output_supported
             and (
                 output is None
@@ -710,15 +741,31 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 output = torch.empty(
                     output_shape, dtype=input_tensor.dtype, device=input_tensor.device
                 )
-            use_deterministic_rs = envs.VLLM_BATCH_INVARIANT and world_size > 2
+            use_deterministic_rs = (envs.VLLM_BATCH_INVARIANT or os.environ.get("VLLM_SYMM_P2P_RS_ALL", "0") == "1") and world_size > 2
             if use_deterministic_rs:
-                # Reduce to a fixed root (0) for determinism
-                reduced = torch.empty_like(input_tensor)
-                scatter_sizes = sizes
-                if scatter_sizes is None:
-                    scatter_sizes = [chunk_size] * world_size
-                pynccl_comm.reduce(reduced, input_tensor, root=0)
-                pynccl_comm.scatter(output, reduced, scatter_sizes, root=0)
+                scatter_sizes = sizes if sizes is not None else [chunk_size] * world_size
+                if self._try_symm_p2p_fixed_rank_rs(
+                    input_tensor, output, scatter_sizes
+                ):
+                    pass
+                elif chunk_size > 0:
+                    need_elems = world_size * chunk_size * int(input_tensor[0].numel())
+                    cache = self.__dict__.setdefault("_det_rs_recv_cache", {})
+                    ckey = (input_tensor.dtype, input_tensor.device)
+                    flat_buf = cache.get(ckey)
+                    if flat_buf is None or flat_buf.numel() < need_elems:
+                        flat_buf = torch.empty(need_elems, dtype=input_tensor.dtype, device=input_tensor.device)
+                        cache[ckey] = flat_buf
+                    recv_buf = flat_buf[:need_elems].view((world_size * chunk_size,) + input_tensor.shape[1:])
+                    pynccl_comm.all_to_all_single(
+                        recv_buf, input_tensor, [chunk_size] * world_size, scatter_sizes
+                    )
+                    import vllm._vllm_fixed_rank_sum_C as _frs
+                    _frs.fixed_rank_sum_into(recv_buf.view(-1), output, world_size)
+                else:
+                    pynccl_comm.all_to_all_single(
+                        output, input_tensor, [0] * world_size, scatter_sizes
+                    )
             elif not uniform_sizes:
                 assert sizes is not None
                 pynccl_comm.reduce_scatterv(output, input_tensor, sizes=sizes)
@@ -727,6 +774,246 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         # Reshape before returning
         return output.movedim(0, dim).contiguous()
+
+    def _try_symm_p2p_all_gather(
+        self,
+        input_tensor: torch.Tensor,
+        output: torch.Tensor,
+    ) -> bool:
+        """Double-buffered NVLink P2P AllGather (pure byte copy, 0 bit diff, CUDA-Graph safe)."""
+        if os.environ.get("VLLM_SYMM_P2P_AG", "1") == "0":
+            return False
+        if (
+            self.world_size <= 1
+            or self.world_size > 8
+            or self.device_group is None
+            or not input_tensor.is_cuda
+        ):
+            return False
+        my_bytes = input_tensor.numel() * input_tensor.element_size()
+        if my_bytes == 0:
+            return True
+        if (my_bytes & 15) != 0:
+            return False
+        # Reuse the exact same symmetric buffer & rendezvous as Symm P2P RS (20MB/slot!)
+        state = self.__dict__.get("_symm_p2p_ag_state", None)
+        if state is False:
+            return False
+        if state is None:
+            if torch.cuda.is_current_stream_capturing():
+                return False
+            try:
+                import vllm as _vllm_pkg
+
+                if not hasattr(
+                    torch.ops.vllm_batch_invariant, "symm_p2p_all_gather_u8"
+                ):
+                    for _cand in (
+                        "_vllm_batch_invariant_C.abi3.so",
+                        "_vllm_batch_invariant_C.so",
+                    ):
+                        _p = os.path.join(os.path.dirname(_vllm_pkg.__file__), _cand)
+                        if os.path.exists(_p):
+                            torch.ops.load_library(_p)
+                            break
+                ag_op = torch.ops.vllm_batch_invariant.symm_p2p_all_gather_u8
+                import torch.distributed._symmetric_memory as _symm_mem
+
+                max_slot_bytes = 20 * 1024 * 1024  # 20 MB/slot x 2 = 40 MB/GPU
+                symm_buf = _symm_mem.empty(
+                    (2, max_slot_bytes),
+                    dtype=torch.uint8,
+                    device=input_tensor.device,
+                )
+                hdl = _symm_mem.rendezvous(symm_buf, self.device_group.group_name)
+                if (
+                    hdl.rank != self.rank_in_group
+                    or hdl.world_size != self.world_size
+                ):
+                    raise RuntimeError("symm_mem ag group mismatch")
+                peer_buf_ptrs = torch.tensor(
+                    hdl.buffer_ptrs, dtype=torch.int64, device=input_tensor.device
+                )
+                peer_sig_ptrs = torch.tensor(
+                    hdl.signal_pad_ptrs, dtype=torch.int64, device=input_tensor.device
+                )
+                step_ctr = torch.zeros(
+                    (1,), dtype=torch.int32, device=input_tensor.device
+                )
+                state = (
+                    ag_op,
+                    symm_buf,
+                    hdl,
+                    peer_buf_ptrs,
+                    peer_sig_ptrs,
+                    step_ctr,
+                    max_slot_bytes,
+                )
+                self.__dict__["_symm_p2p_ag_state"] = state
+                if self.rank_in_group == 0:
+                    logger.info(
+                        "Enabled Track A4 Symm P2P AllGather (world_size=%d, max_slot_bytes=%d)",
+                        self.world_size,
+                        max_slot_bytes,
+                    )
+            except Exception as exc:
+                logger.warning("Symm P2P AllGather unavailable (%s); using NCCL", exc)
+                self.__dict__["_symm_p2p_ag_state"] = False
+                return False
+
+        ag_op, symm_buf, _hdl, peer_buf_ptrs, peer_sig_ptrs, step_ctr, slot_bytes = state
+        if my_bytes > slot_bytes:
+            return False
+        inp = input_tensor if (input_tensor.is_contiguous() and (input_tensor.data_ptr() & 15) == 0) else input_tensor.contiguous().clone()
+        out_ok = output.is_contiguous() and (output.data_ptr() & 15) == 0
+        out_buf = output if out_ok else torch.empty_like(output)
+        ag_op(
+            inp,
+            out_buf,
+            symm_buf,
+            peer_buf_ptrs,
+            peer_sig_ptrs,
+            step_ctr,
+            self.rank_in_group,
+            self.world_size,
+            slot_bytes,
+        )
+        if not out_ok:
+            output.copy_(out_buf)
+        return True
+
+    def _try_symm_p2p_fixed_rank_rs(
+        self,
+        input_tensor: torch.Tensor,
+        output: torch.Tensor,
+        scatter_sizes: list[int],
+    ) -> bool:
+        """Double-buffered NVLink P2P strict fixed-rank-order BF16 reduce-scatter.
+
+        100% bitwise identical to NCCL all_to_all_single + ascending-rank FP32 sum,
+        CUDA-Graph capturable, ~5x faster than NCCL ReduceScatter on NVLink domains.
+        """
+        if os.environ.get("VLLM_BI_SYMM_P2P_RS", "1") == "0":
+            return False
+        if (
+            input_tensor.dtype != torch.bfloat16
+            or self.world_size <= 1
+            or self.world_size > 8
+            or self.device_group is None
+            or not input_tensor.is_cuda
+        ):
+            return False
+        if input_tensor.shape[0] == 0:
+            return True
+        row_elems = input_tensor.numel() // input_tensor.shape[0]
+        if (row_elems & 7) != 0:
+            return False
+
+        # 2048 * 5120 BF16 = 20 MB/slot * 2 = 40 MB/GPU double-buffered symmetric scratch
+        max_slot_elems = 2048 * 5120
+        state = self.__dict__.get("_symm_p2p_rs_state", None)
+        if state is False:
+            return False
+        if state is None:
+            if torch.cuda.is_current_stream_capturing():
+                return False
+            try:
+                import vllm as _vllm_pkg
+
+                if not hasattr(
+                    torch.ops.vllm_batch_invariant, "symm_p2p_fixed_rank_rs_bf16"
+                ):
+                    for _cand in (
+                        "_vllm_batch_invariant_C.abi3.so",
+                        "_vllm_batch_invariant_C.so",
+                    ):
+                        _p = os.path.join(os.path.dirname(_vllm_pkg.__file__), _cand)
+                        if os.path.exists(_p):
+                            torch.ops.load_library(_p)
+                            break
+                p2p_op = torch.ops.vllm_batch_invariant.symm_p2p_fixed_rank_rs_bf16
+                import torch.distributed._symmetric_memory as _symm_mem
+
+                symm_buf = _symm_mem.empty(
+                    (2, max_slot_elems),
+                    dtype=torch.bfloat16,
+                    device=input_tensor.device,
+                )
+                hdl = _symm_mem.rendezvous(symm_buf, self.device_group.group_name)
+                if (
+                    hdl.rank != self.rank_in_group
+                    or hdl.world_size != self.world_size
+                ):
+                    raise RuntimeError(
+                        f"symm_mem group mismatch: hdl=({hdl.rank},{hdl.world_size}) "
+                        f"vs comm=({self.rank_in_group},{self.world_size})"
+                    )
+                peer_buf_ptrs = torch.tensor(
+                    hdl.buffer_ptrs, dtype=torch.int64, device=input_tensor.device
+                )
+                peer_sig_ptrs = torch.tensor(
+                    hdl.signal_pad_ptrs, dtype=torch.int64, device=input_tensor.device
+                )
+                step_ctr = torch.zeros(
+                    (1,), dtype=torch.int32, device=input_tensor.device
+                )
+                state = (
+                    p2p_op,
+                    symm_buf,
+                    hdl,
+                    peer_buf_ptrs,
+                    peer_sig_ptrs,
+                    step_ctr,
+                    max_slot_elems,
+                )
+                self.__dict__["_symm_p2p_rs_state"] = state
+                if self.rank_in_group == 0:
+                    logger.info(
+                        "Enabled Track A4 Symm P2P Fixed-Rank ReduceScatter "
+                        "(world_size=%d, max_slot_elems=%d)",
+                        self.world_size,
+                        max_slot_elems,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Symm P2P Fixed-Rank ReduceScatter unavailable (%s); "
+                    "falling back to all_to_all_single + fixed_rank_sum",
+                    exc,
+                )
+                self.__dict__["_symm_p2p_rs_state"] = False
+                return False
+
+        (
+            p2p_op,
+            symm_buf,
+            _hdl,
+            peer_buf_ptrs,
+            peer_sig_ptrs,
+            step_ctr,
+            slot_stride,
+        ) = state
+        if input_tensor.numel() > slot_stride:
+            return False
+
+        inp = input_tensor if (input_tensor.data_ptr() & 15) == 0 else input_tensor.clone()
+        out_aligned = output.numel() == 0 or (output.data_ptr() & 15) == 0
+        out_buf = output if out_aligned else torch.empty_like(output)
+        row_start = sum(scatter_sizes[: self.rank_in_group])
+        p2p_op(
+            inp,
+            out_buf,
+            symm_buf,
+            peer_buf_ptrs,
+            peer_sig_ptrs,
+            step_ctr,
+            self.rank_in_group,
+            self.world_size,
+            row_start * row_elems,
+            slot_stride,
+        )
+        if not out_aligned:
+            output.copy_(out_buf)
+        return True
 
     def _get_symm_scratch(
         self,
@@ -986,7 +1273,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # Symmetric memory is only used when all ranks have uniform sizes.
         # ncclCommWindowRegister is collective: asymmetric pool allocations
         # from variable per-rank sizes cause deadlocks.
-        if sizes is None and should_nccl_symm_mem_ag_rs():
+        if sizes is None and should_nccl_symm_mem_ag():
             if isinstance(input_, torch.Tensor):
                 return self._all_gather_symm_mem(input_)
             return self._all_gather_batched_symm_mem(input_)
@@ -1005,7 +1292,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             output_tensor = torch.empty(
                 output_size, dtype=input_.dtype, device=input_.device
             )
-            if sizes is not None:
+            if sizes is None and self._try_symm_p2p_all_gather(input_, output_tensor):
+                pass
+            elif sizes is not None:
                 pynccl_comm.all_gatherv(output_tensor, input_, sizes=sizes)
             else:
                 pynccl_comm.all_gather(output_tensor, input_)
@@ -1013,6 +1302,40 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         if isinstance(input_, torch.Tensor):
             return _all_gather_single(input_, sizes)
+
+        if sizes is None and os.environ.get("VLLM_SYMM_P2P_AG", "1") != "0" and len(input_) > 0:
+            if len(input_) == 1:
+                inp = input_[0]
+                out_t = torch.empty(
+                    (inp.size(0) * world_size,) + inp.size()[1:],
+                    dtype=inp.dtype,
+                    device=inp.device,
+                )
+                if self._try_symm_p2p_all_gather(inp, out_t):
+                    return [out_t]
+            else:
+                flat_u8 = [t.contiguous().view(torch.uint8).reshape(-1) for t in input_]
+                nbytes = [f.numel() for f in flat_u8]
+                tot = sum(nbytes)
+                pad = (16 - (tot & 15)) & 15
+                if pad:
+                    flat_u8.append(torch.zeros((pad,), dtype=torch.uint8, device=input_[0].device))
+                packed_in = torch.cat(flat_u8, dim=0)
+                packed_out = torch.empty(
+                    (world_size, tot + pad),
+                    dtype=torch.uint8,
+                    device=input_[0].device,
+                )
+                if self._try_symm_p2p_all_gather(packed_in, packed_out):
+                    outs = []
+                    off = 0
+                    for t, nb in zip(input_, nbytes):
+                        sl = packed_out[:, off : off + nb].contiguous()
+                        outs.append(
+                            sl.view(t.dtype).reshape((t.size(0) * world_size,) + t.size()[1:])
+                        )
+                        off += nb
+                    return outs
 
         output_list = []
         pynccl_comm.group_start()

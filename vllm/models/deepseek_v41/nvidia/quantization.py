@@ -22,6 +22,7 @@ import functools
 from typing import TYPE_CHECKING, Any
 
 import torch
+from vllm import envs
 
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
@@ -60,6 +61,8 @@ def mxfp8_linear_as_bf16() -> bool:
     linear backend is requested explicitly and not at TP1, where every rank
     holds whole dense layers and the BF16 copy and the GEMV's packed copy cost
     12.4 GiB per GPU for DeepSeek-V4.1-Flash, against about 1% of decode time."""
+    if envs.VLLM_BI_CROSS_ARCH:
+        return False
     if current_platform.is_device_capability(80):
         return True
     if not current_platform.is_device_capability(90):
@@ -162,7 +165,8 @@ def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
             bias: torch.Tensor | None = None,
         ) -> torch.Tensor:
             if (
-                self.gemv is not None
+                (not envs.VLLM_BATCH_INVARIANT)
+                and self.gemv is not None
                 and bias is None
                 and x.dim() == 2
                 and 0 < x.shape[0] <= GEMV_MAX_ROWS

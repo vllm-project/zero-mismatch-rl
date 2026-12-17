@@ -118,6 +118,7 @@ def indexer_k_norm_rope_store(
         SHUFFLE=shuffle,
         BLOCK_TILE_SIZE=_BLOCK_TILE_SIZE,
         HEAD_TILE_SIZE=_HEAD_TILE_SIZE,
+        XARCH_MODE=bool(__import__("vllm.envs", fromlist=["VLLM_BI_CROSS_ARCH"]).VLLM_BI_CROSS_ARCH),
         num_warps=1,
         **launch_kwargs,
     )
@@ -147,6 +148,7 @@ def _indexer_k_norm_rope_quant_store_kernel(
     SHUFFLE: tl.constexpr,
     BLOCK_TILE_SIZE: tl.constexpr,
     HEAD_TILE_SIZE: tl.constexpr,
+    XARCH_MODE: tl.constexpr = False,
 ):
     token_idx = tl.program_id(0)
 
@@ -163,8 +165,21 @@ def _indexer_k_norm_rope_quant_store_kernel(
     # ── k_norm (fp32 throughout, bf16 roundtrip like the reference) ────
     k = tl.load(k_pre_ptr + token_idx * k_pre_stride + block).to(tl.float32)
     rms_w = tl.load(rms_norm_weight_ptr + block).to(tl.float32)
-    variance = tl.sum(k * k, axis=0) / HEAD_SIZE
-    k = (k * tl.rsqrt(variance + rms_norm_eps) * rms_w).to(tl.bfloat16)
+    if XARCH_MODE:
+        sq = k * k
+        a, b = tl.split(tl.reshape(sq, (HEAD_SIZE // 2, 2))); sq = a + b
+        a, b = tl.split(tl.reshape(sq, (HEAD_SIZE // 4, 2))); sq = a + b
+        a, b = tl.split(tl.reshape(sq, (HEAD_SIZE // 8, 2))); sq = a + b
+        a, b = tl.split(tl.reshape(sq, (HEAD_SIZE // 16, 2))); sq = a + b
+        a, b = tl.split(tl.reshape(sq, (HEAD_SIZE // 32, 2))); sq = a + b
+        a, b = tl.split(tl.reshape(sq, (HEAD_SIZE // 64, 2))); sq = a + b
+        a, b = tl.split(sq)
+        variance = (a + b) * (1.0 / HEAD_SIZE)
+        rstd = tl.math.div_rn(1.0, tl.math.sqrt_rn(variance + rms_norm_eps))
+    else:
+        variance = tl.sum(k * k, axis=0) / HEAD_SIZE
+        rstd = tl.rsqrt(variance + rms_norm_eps)
+    k = (k * rstd * rms_w).to(tl.bfloat16)
     k = k.to(tl.float32)
 
     # ── Register-based GPT-J forward RoPE in fp32 ─────────────────────
@@ -245,8 +260,16 @@ def _indexer_k_norm_rope_quant_store_kernel(
         result_bf16 = result.to(tl.bfloat16).to(tl.float32)
         INV_FP8_MAX: tl.constexpr = 1.0 / FP8_MAX
         absmax = tl.maximum(tl.max(tl.abs(result_bf16), axis=0), 1e-4)
-        exponent = tl.ceil(tl.log2(absmax * INV_FP8_MAX))
-        inv_scale = tl.exp2(-exponent)
+        if XARCH_MODE:
+            q_ratio = tl.math.div_rn(absmax, FP8_MAX)
+            u_bits = q_ratio.to(tl.int32, bitcast=True)
+            exp_i = tl.minimum(tl.maximum(((u_bits + 0x007FFFFF) >> 23) - 127, -126), 126)
+            inv_scale = ((127 - exp_i) << 23).to(tl.float32, bitcast=True)
+            pos_scale = ((exp_i + 127) << 23).to(tl.float32, bitcast=True)
+        else:
+            exponent = tl.ceil(tl.log2(absmax * INV_FP8_MAX))
+            inv_scale = tl.exp2(-exponent)
+            pos_scale = tl.exp2(exponent)
         x_clamped = tl.clamp(result_bf16 * inv_scale, -FP8_MAX, FP8_MAX)
         x_uint8 = x_clamped.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
         if SHUFFLE:
@@ -260,7 +283,7 @@ def _indexer_k_norm_rope_quant_store_kernel(
         if MX_SCALE:
             tl.store(
                 scale_ptr.to(tl.pointer_type(tl.int32)),
-                pack_ue8m0_x4(tl.exp2(exponent)),
+                pack_ue8m0_x4(pos_scale),
             )
         else:
-            tl.store(scale_ptr.to(tl.pointer_type(tl.float32)), tl.exp2(exponent))
+            tl.store(scale_ptr.to(tl.pointer_type(tl.float32)), pos_scale)

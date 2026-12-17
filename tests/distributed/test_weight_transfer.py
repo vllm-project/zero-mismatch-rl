@@ -1714,6 +1714,112 @@ def test_sparse_disk_bad_file_is_refused_before_any_write_cpu(
     assert _bits(server.model) == expected
 
 
+def test_sparse_disk_xor_compressed_two_stage_and_sha256_cpu(
+    tmp_path, monkeypatch
+):
+    """Bitwise-XOR deltas with compression, two-stage `stage_only`, and
+    fail-closed base/target SHA-256 verification equal cold-start bit for bit."""
+    from vllm.distributed.weight_transfer.sparse_disk_engine import (
+        diff_sparse_patches,
+    )
+    from vllm.model_executor.model_loader.reload import lifecycle
+
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+    monkeypatch.setattr(lifecycle, "_weight_update_active", False)
+
+    checkpoint, patch_dir = tmp_path / "checkpoint", tmp_path / "patches"
+    _write_sparse_disk_checkpoint(checkpoint)
+    patch_dir.mkdir()
+    base = _read_sparse_disk_checkpoint(checkpoint)
+    v1_state = _dense_patch(base, _SPARSE_DISK_VERSIONS[:1])
+    v2_state = _dense_patch(base, _SPARSE_DISK_VERSIONS)
+
+    server = _SparseDiskServer(checkpoint)
+    trainer = WeightTransferTrainerFactory.trainer_init(
+        SparseDiskTrainerInitInfo(
+            patch_dir=str(patch_dir),
+            mode="xor",
+            compression="auto",
+            verify_sha256=True,
+            rank=0,
+        ),
+        client=server,
+    )
+    assert isinstance(trainer, SparseDiskTrainerWeightTransferEngine)
+    # Initial handshake at base_version=0 builds the host copy before serving
+    trainer.send_weights()
+
+    # Step 1: two-stage decoupled stage_weights() -> send_weights()
+    p1 = trainer.publish_diff(base, v1_state, block_bytes=4)
+    assert p1 is not None and p1.read_bytes()[:4] == b"SDZ1"
+
+    base_bits = _bits(server.model)
+    ptrs_before = {n: p.data_ptr() for n, p in server.model.named_parameters()}
+    trainer.stage_weights()
+    # Stage 1 must not mutate live model weights while serving
+    assert _bits(server.model) == base_bits
+    assert server.engine._copy is not None and server.engine._copy.version == 1
+
+    trainer.send_weights()
+    assert _bits(server.model) == _bits(
+        _sparse_disk_model({k: v.clone() for k, v in v1_state.items()})
+    )
+    for n, p in server.model.named_parameters():
+        assert p.data_ptr() == ptrs_before[n]
+
+    # Step 2: second consecutive XOR compressed step
+    trainer.publish_diff(v1_state, v2_state, block_bytes=4)
+    trainer.send_weights()
+    expected_v2 = _bits(
+        _sparse_disk_model({k: v.clone() for k, v in v2_state.items()})
+    )
+    assert _bits(server.model) == expected_v2
+
+    # Fail-closed base SHA-256 check refuses a delta built from the wrong base
+    wrong_patches, wrong_base_sha, wrong_target_sha = diff_sparse_patches(
+        base, v2_state, mode="xor", block_bytes=4
+    )
+    save_sparse_patches(
+        wrong_patches,
+        patch_dir,
+        3,
+        mode="xor",
+        compression="zlib",
+        base_sha256=wrong_base_sha,
+        target_sha256=wrong_target_sha,
+    )
+    server.start_weight_update()
+    with pytest.raises(ValueError, match="base SHA256 mismatch"):
+        server.update_weights({"version": 3})
+    # Host copy stays uncorrupted at version 2
+    assert server.engine._copy is not None and server.engine._copy.version == 2
+    server.catch_up(2)
+    assert _bits(server.model) == expected_v2
+
+    # Fail-closed target SHA-256 check refuses a corrupted target digest
+    patch_file(patch_dir, 3).unlink()
+    v3_state = {k: v.clone() for k, v in v2_state.items()}
+    v3_state["b"] = v3_state["b"] + 1.0
+    p3_patches, p3_base_sha, p3_target_sha = diff_sparse_patches(
+        v2_state, v3_state, mode="xor", block_bytes=4
+    )
+    p3_target_sha["b"] = "0" * 64
+    save_sparse_patches(
+        p3_patches,
+        patch_dir,
+        3,
+        mode="xor",
+        compression="zlib",
+        base_sha256=p3_base_sha,
+        target_sha256=p3_target_sha,
+    )
+    server.start_weight_update()
+    with pytest.raises(ValueError, match="target SHA256 mismatch"):
+        server.update_weights({"version": 3})
+    server.catch_up(2)
+    assert _bits(server.model) == expected_v2
+
+
 # --- Unit Tests: IPCWeightTransferUpdateInfo Validation ---
 
 

@@ -53,6 +53,47 @@ engine.send_weights()     # between /pause and /resume: apply the version and re
 orchestrator that publishes files itself can call `save_sparse_patches(patches,
 patch_dir, version)` and drive the client with `{"version": version}`.
 
+## Bitwise-XOR Deltas, Compression, Two-Stage Staging, and SHA-256 Verification
+
+For quantized RL updates where only a few bits/ULPs change per step,
+`sparse_disk` also supports **`sparse_disk/2`** features (fully backward
+compatible with `sparse_disk/1` defaults):
+
+- **Bitwise-XOR + Zstd/zlib compression (`mode="xor"`, `compression="auto"|"zstd"|"zlib"`)**:
+  `diff_sparse_patches(base_state, new_state, mode="xor", block_bytes=32)`
+  computes `old_bits ^ new_bits` coalesced to `block_bytes` boundaries (e.g.
+  K=32 MXFP8/MXFP4 blocks) and `publish_diff(...)` compresses the safetensors
+  payload with Zstd (falling back to zlib if `zstandard` is not installed).
+  Workers auto-detect compressed `SDZ1` files and apply `^=` bit-for-bit in
+  their host copy.
+- **Two-stage decoupled staging (`stage_weights()` / `stage_only=True`)**:
+  call `engine.stage_weights()` while the inference server continues serving so
+  workers read, decompress, validate, and apply patch files into their host
+  copy without touching live GPU weights. During `/pause`, `send_weights()`
+  commits the already-staged host copy immediately.
+- **Fail-closed SHA-256 verification (`verify_sha256=True`)**:
+  records per-tensor `base_sha256` and `target_sha256` digests in the patch
+  header. Workers verify `base_sha256` before mutating the host copy and
+  `target_sha256` after applying, refusing mismatched deltas fail-closed.
+
+```python
+engine = WeightTransferTrainerFactory.trainer_init(
+    SparseDiskTrainerInitInfo(
+        patch_dir="/shared/run-42/patches",
+        mode="xor",
+        compression="auto",   # zstd if installed, else zlib
+        verify_sha256=True,
+        rank=0,
+    ),
+    client=HTTPVLLMWeightSyncClient("http://localhost:8000"),
+)
+engine.send_weights()                         # once before serving
+
+engine.publish_diff(prev_state, curr_state)   # while serving
+engine.stage_weights()                        # Stage 1: decompress & map while serving
+engine.send_weights()                         # Stage 2: commit during /pause
+```
+
 ## Storage and the host copy
 
 - **Patch files.** `patch_file(patch_dir, version)`, named

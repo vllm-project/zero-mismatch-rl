@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import torch
+from vllm import envs
 
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -19,9 +20,9 @@ def _hc_prenorm_gemm_outputs(
         tf32_hc_prenorm_gemm,
     )
 
-    use_deep_gemm = is_deep_gemm_supported() or not use_tilelang_fallback
+    use_deep_gemm = (not envs.VLLM_BATCH_INVARIANT) and (not envs.VLLM_BI_CROSS_ARCH) and (is_deep_gemm_supported() or not use_tilelang_fallback)
     num_tokens = x.shape[0]
-    n_splits = compute_mhc_num_splits(x.shape[1], num_tokens) if use_deep_gemm else 1
+    n_splits = 1 if envs.VLLM_BATCH_INVARIANT else (compute_mhc_num_splits(x.shape[1], num_tokens) if use_deep_gemm else 1)
     out = torch.empty(
         n_splits,
         num_tokens,
@@ -141,9 +142,9 @@ def mhc_pre_delayed_tilelang(
     if num_tokens == 0:
         return outputs
 
-    use_deep_gemm = is_deep_gemm_supported()
+    use_deep_gemm = (not envs.VLLM_BATCH_INVARIANT) and (not envs.VLLM_BI_CROSS_ARCH) and is_deep_gemm_supported()
     n_splits = (
-        compute_mhc_pre_num_splits(input_size, num_tokens) if use_deep_gemm else 1
+        1 if envs.VLLM_BATCH_INVARIANT else (compute_mhc_pre_num_splits(input_size, num_tokens) if use_deep_gemm else 1)
     )
     mixes = torch.empty(
         n_splits, num_tokens, mix_size, dtype=torch.float32, device=residual.device
@@ -365,7 +366,7 @@ def mhc_fused_post_pre_delayed_tilelang(
             aux,
         )
 
-    fused_config = mhc_fused_post_pre_split_config(num_tokens, hidden_size, hc_mult)
+    fused_config = None if envs.VLLM_BATCH_INVARIANT else mhc_fused_post_pre_split_config(num_tokens, hidden_size, hc_mult)
     if fused_config is not None:
         mixes, sqrsum, residual_cur = _MHC_FUSED_TILELANG_KERNEL(
             comb_res_mix,
@@ -390,7 +391,7 @@ def mhc_fused_post_pre_delayed_tilelang(
         )
         # The delayed epilogue is compiled per bucketed split count, so the
         # projection has to use the same bucket rather than the raw estimate.
-        use_deep_gemm = is_deep_gemm_supported()
+        use_deep_gemm = (not envs.VLLM_BATCH_INVARIANT) and (not envs.VLLM_BI_CROSS_ARCH) and is_deep_gemm_supported()
         n_splits = (
             compute_mhc_pre_num_splits(input_size, num_tokens) if use_deep_gemm else 1
         )
@@ -878,7 +879,7 @@ def _mhc_fused_post_pre_tilelang_impl(
     post_layer_mix_flat = post_layer_mix.view(num_tokens, hc_mult)
     comb_res_mix_flat = comb_res_mix.view(num_tokens, hc_mult, hc_mult)
 
-    fused_config = mhc_fused_post_pre_split_config(num_tokens, hidden_size, hc_mult)
+    fused_config = None if envs.VLLM_BATCH_INVARIANT else mhc_fused_post_pre_split_config(num_tokens, hidden_size, hc_mult)
 
     post_mix_cur = torch.empty(
         num_tokens,

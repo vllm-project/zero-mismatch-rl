@@ -737,7 +737,7 @@ def test_dcp_group_ranks_match_collective_order(
         parallel_config=ParallelConfig(distributed_executor_backend="mp"),
         engram_config=None,
     )
-    for name in ("_TP", "_ETP", "_ENGRAM_DP", "_DCP", "_PCP", "_PP", "_DP"):
+    for name in ("_TP", "_ETP", "_ENGRAM_DP", "_ENGRAM_SHM", "_DCP", "_PCP", "_PP", "_DP"):
         monkeypatch.setattr(parallel_state, name, None)
     monkeypatch.setattr(parallel_state, "_EP", None)
     monkeypatch.setattr(parallel_state, "_EPLB", None)

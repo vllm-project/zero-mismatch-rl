@@ -7,6 +7,7 @@ from typing import Any
 
 import torch
 
+from vllm import envs
 from vllm.model_executor.kernels.mhc.tilelang_kernels import (
     compute_num_split,
     mhc_pre_big_fuse_with_norm_tilelang,
@@ -18,6 +19,8 @@ from vllm.utils.math_utils import cdiv
 
 
 def compute_mhc_num_splits(input_size: int, num_tokens: int) -> int:
+    if envs.VLLM_BATCH_INVARIANT:
+        return 1
     return compute_num_split(64, input_size, cdiv(num_tokens, 64))
 
 

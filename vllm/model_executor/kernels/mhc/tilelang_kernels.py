@@ -9,6 +9,7 @@ from functools import cache
 from typing import Any
 
 import torch
+from vllm import envs
 
 from vllm.model_executor.warmup.jit_warmup import WarmupIntRange, zip_inputs
 from vllm.model_executor.warmup.jit_warmup_tilelang_helper import (
@@ -1170,9 +1171,10 @@ class HcPrenormGemmTileLangKernel(
         **compile_key_fields: int,
     ) -> CompileKey:
         use_default_config = n_splits == 1 and tile_n == 12 and n_thr == 512
-        use_block_m = use_default_config and num_tokens >= 1024
+        use_block_m = (not envs.VLLM_BATCH_INVARIANT) and use_default_config and num_tokens >= 1024
         use_small_tile = (
-            use_default_config
+            (not envs.VLLM_BATCH_INVARIANT)
+            and use_default_config
             and not use_block_m
             and num_tokens < 128
             and hc_hidden_size % 1024 == 0
@@ -1388,13 +1390,21 @@ class MhcPreBigFuseTileLangKernel(
         **compile_key_fields: float,
     ) -> CompileKey:
         pre_gemm_n_splits = (
-            compute_num_split(64, pre_gemm_k, (num_tokens + 63) // 64)
-            if use_pre_gemm_splits
-            else n_splits
+            1
+            if envs.VLLM_BATCH_INVARIANT
+            else (
+                compute_num_split(64, pre_gemm_k, (num_tokens + 63) // 64)
+                if use_pre_gemm_splits
+                else n_splits
+            )
         )
         # The epilogue reduces over whatever the fused kernel split the GEMM
         # into, so both have to read the same config.
-        fused_config = mhc_fused_post_pre_split_config(num_tokens, hidden_size, hc_mult)
+        fused_config = (
+            None
+            if envs.VLLM_BATCH_INVARIANT
+            else mhc_fused_post_pre_split_config(num_tokens, hidden_size, hc_mult)
+        )
         actual_n_splits = (
             fused_config[1]
             if use_fused_tilelang and fused_config is not None

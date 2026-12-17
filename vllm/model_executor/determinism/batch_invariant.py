@@ -589,6 +589,17 @@ def log_softmax(input: torch.Tensor, dim: int = -1) -> torch.Tensor:
     # Allocate output tensor
     output = torch.empty((n_rows, n_cols), dtype=input_2d.dtype, device=input_2d.device)
 
+    from vllm import envs
+    if (
+        envs.VLLM_BI_CROSS_ARCH
+        and input_2d.is_cuda
+        and input_2d.dtype in (torch.float32, torch.bfloat16)
+    ):
+        from vllm.model_executor.kernels.batch_invariant import softmax_xarch
+
+        softmax_xarch(input_2d, log_mode=True, output=output)
+        return output.reshape(original_shape)
+
     # Choose block size based on the number of columns
     BLOCK_SIZE = 1024
 
@@ -619,6 +630,17 @@ def softmax(input: torch.Tensor, dim: int = -1) -> torch.Tensor:
     input_2d = input.reshape(-1, input.shape[-1])
     n_rows, n_cols = input_2d.shape
     output = torch.empty((n_rows, n_cols), dtype=input_2d.dtype, device=input_2d.device)
+
+    from vllm import envs
+    if (
+        envs.VLLM_BI_CROSS_ARCH
+        and input_2d.is_cuda
+        and input_2d.dtype in (torch.float32, torch.bfloat16)
+    ):
+        from vllm.model_executor.kernels.batch_invariant import softmax_xarch
+
+        softmax_xarch(input_2d, log_mode=False, output=output)
+        return output.reshape(original_shape)
 
     _softmax_kernel[(n_rows,)](
         input_2d,
@@ -771,12 +793,142 @@ def mean_dim(
     return output
 
 
+_FI_MM_BF16_FN = None
+_FI_MM_BF16_CHECKED = False
+_DG_BF16_DET_FN = None
+_DG_BF16_DET_INIT = False
+
+
+def _try_flashinfer_mm_bf16_bi(a, b, bias=None):
+    global _FI_MM_BF16_FN, _FI_MM_BF16_CHECKED
+    if not _FI_MM_BF16_CHECKED:
+        _FI_MM_BF16_CHECKED = True
+        try:
+            import flashinfer as _fi
+            if hasattr(_fi, "mm_bf16") and torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+                _FI_MM_BF16_FN = _fi.mm_bf16
+        except Exception:
+            _FI_MM_BF16_FN = None
+    fn = _FI_MM_BF16_FN
+    if (
+        fn is not None
+        and a.is_cuda
+        and b.is_cuda
+        and a.dtype == torch.bfloat16
+        and b.dtype == torch.bfloat16
+        and a.ndim == 2
+        and b.ndim == 2
+        and a.shape[0] > 0
+        and a.shape[1] > 0
+        and b.shape[1] > 0
+        and (a.shape[1] & 7) == 0
+        and (b.shape[1] & 7) == 0
+        and a.stride(1) == 1
+        and (b.stride(0) == 1 or b.stride(1) == 1)
+        and (
+            bias is None
+            or (bias.is_cuda and bias.dtype == torch.bfloat16 and bias.ndim == 1 and bias.shape[0] == b.shape[1])
+        )
+    ):
+        a_in = a if a.is_contiguous() else a.contiguous()
+        return fn(a_in, b, bias=bias, backend="auto", batch_invariant=True)
+    return None
+
+
+def _try_deepgemm_bf16_bi(a, b, bias=None):
+    global _DG_BF16_DET_FN, _DG_BF16_DET_INIT
+    if not _DG_BF16_DET_INIT:
+        _DG_BF16_DET_INIT = True
+        try:
+            if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9:
+                from vllm.utils.deep_gemm import _import_deep_gemm
+                _dg = _import_deep_gemm()
+                if _dg is not None and hasattr(_dg, "bf16_gemm_nt") and hasattr(_dg, "use_deterministic_algorithms"):
+                    _dg.use_deterministic_algorithms(True)
+                    _DG_BF16_DET_FN = _dg.bf16_gemm_nt
+        except Exception:
+            _DG_BF16_DET_FN = None
+    fn = _DG_BF16_DET_FN
+    if (
+        fn is not None
+        and a.is_cuda
+        and b.is_cuda
+        and a.dtype == torch.bfloat16
+        and b.dtype == torch.bfloat16
+        and a.ndim == 2
+        and b.ndim == 2
+        and a.shape[0] > 0
+        and a.shape[1] % 64 == 0
+        and b.shape[1] % 8 == 0
+        and b.stride(0) == 1
+        and b.stride(1) == a.shape[1]
+    ):
+        a_in = a if (a.stride(1) == 1 and a.is_contiguous()) else a.contiguous()
+        b_nt = b.T
+        if b_nt.is_contiguous():
+            out = torch.empty((a_in.shape[0], b.shape[1]), dtype=torch.bfloat16, device=a_in.device)
+            fn(a_in, b_nt, out)
+            if bias is not None:
+                out.add_(bias)
+            return out
+    return None
+
+
+
+def _try_xarch_bf16_splitk_mm(a, b, bias=None):
+    """Fast SM90<->SM100 0-bit-diff fixed-chunk Split-K BF16 GEMM."""
+    if (
+        a.device.type != "cuda"
+        or a.dtype != torch.bfloat16
+        or b.dtype != torch.bfloat16
+        or a.ndim != 2
+        or b.ndim != 2
+    ):
+        return None
+    m, k = a.shape
+    n = b.shape[1]
+    if k < 64 or (k % 64) != 0 or n > 4096:
+        return None
+    if bias is not None and (bias.dtype != torch.bfloat16 or bias.ndim != 1 or bias.shape[0] != n):
+        return None
+    a_c = a if a.is_contiguous() else a.contiguous()
+    w_c = b.T
+    if not w_c.is_contiguous():
+        w_c = w_c.contiguous()
+    if (a_c.data_ptr() & 15) != 0 or (w_c.data_ptr() & 15) != 0:
+        return None
+    from vllm.model_executor.kernels.batch_invariant import (
+        batch_invariant_quant_kernel_available,
+    )
+    if not batch_invariant_quant_kernel_available():
+        return None
+    op = getattr(torch.ops.vllm_batch_invariant, "bf16_splitk_mm_xarch", None)
+    if op is None:
+        return None
+    b_c = bias.contiguous() if bias is not None else None
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=a_c.device)
+    op(a_c, w_c, b_c, out)
+    return out
+
+
 def mm_batch_invariant(a, b, bias=None):
     if a.device.type == "xpu":
         # The descriptor kernel reads the bias at unit stride.
         if bias is not None:
             bias = bias.contiguous()
         return matmul_descriptor_persistent(a, b, bias=bias)
+    from vllm import envs
+    if not envs.VLLM_BI_CROSS_ARCH:
+        fi_out = _try_flashinfer_mm_bf16_bi(a, b, bias=bias)
+        if fi_out is not None:
+            return fi_out
+        dg_out = _try_deepgemm_bf16_bi(a, b, bias=bias)
+        if dg_out is not None:
+            return dg_out
+    if envs.VLLM_BI_CROSS_ARCH:
+        sk_out = _try_xarch_bf16_splitk_mm(a, b, bias=bias)
+        if sk_out is not None:
+            return sk_out
     return matmul_persistent(a, b, bias=bias)
 
 
@@ -1082,6 +1234,31 @@ def _rms_norm_kernel(
         tl.store(output_row_start_ptr + col_idx, output, mask=mask)
 
 
+def _as_2d_rms_view_or_copy(t: torch.Tensor) -> tuple[torch.Tensor, bool]:
+    """Return ``(t_2d, is_view)`` with shape ``(-1, H)`` and ``stride(-1) == 1``.
+
+    ``is_view`` is True ONLY when ``t_2d`` is a verified zero-copy,
+    non-overlapping alias of ``t`` (so in-place writes to ``t_2d`` directly
+    mutate ``t``). Otherwise ``t_2d`` is a contiguous copy and callers doing
+    in-place updates MUST write back via ``t.copy_(t_2d.reshape(t.shape))``.
+    """
+    hidden = t.shape[-1]
+    if t.numel() == 0:
+        return t.reshape(0, hidden), False
+    if t.stride(-1) == 1:
+        try:
+            view_2d = t.view(-1, hidden)
+            if (
+                view_2d.stride(-1) == 1
+                and view_2d.data_ptr() == t.data_ptr()
+                and (view_2d.shape[0] <= 1 or view_2d.stride(0) >= hidden)
+            ):
+                return view_2d, True
+        except RuntimeError:
+            pass
+    return t.reshape(-1, hidden).contiguous(), False
+
+
 def rms_norm_batch_invariant(
     input: torch.Tensor,
     weight: torch.Tensor | None,
@@ -1102,6 +1279,26 @@ def rms_norm_batch_invariant(
         is provided
 
     """
+    if envs.VLLM_BI_CROSS_ARCH and input.is_cuda:
+        from vllm.model_executor.kernels.batch_invariant import rms_norm_xarch
+
+        orig_shape = input.shape
+        if residual is not None:
+            assert input.shape == residual.shape, (
+                f"Input shape {input.shape} must match residual shape {residual.shape}"
+            )
+            in_2d, in_is_view = _as_2d_rms_view_or_copy(input)
+            res_2d, res_is_view = _as_2d_rms_view_or_copy(residual)
+            rms_norm_xarch(in_2d, weight, eps, residual_2d=res_2d, output=in_2d)
+            if not in_is_view:
+                input.copy_(in_2d.reshape(orig_shape))
+            if not res_is_view:
+                residual.copy_(res_2d.reshape(orig_shape))
+            return input, residual
+        in_2d, _ = _as_2d_rms_view_or_copy(input)
+        out_2d = torch.empty(in_2d.shape, dtype=in_2d.dtype, device=in_2d.device)
+        rms_norm_xarch(in_2d, weight, eps, output=out_2d)
+        return out_2d.reshape(orig_shape)
     if residual is not None:
         assert input.shape == residual.shape, (
             f"Input shape {input.shape} must match residual shape {residual.shape}"
@@ -1494,19 +1691,13 @@ def override_envs_for_invariance():
         pin_nccl_env(
             {
                 "NCCL_COLLNET_ENABLE": "0",
-                "NCCL_NVLS_ENABLE": "0",
                 "NCCL_P2P_NET_DISABLE": "1",
-                "NCCL_MIN_NCHANNELS": "1",
-                "NCCL_MAX_NCHANNELS": "1",
-                "NCCL_PROTO": "Simple",
                 # NCCL >= 2.31 zero-fills the algorithm table of every collective
                 # when NCCL_ALGO is set and re-enables only the named ones; together
                 # with the NCCL_PROTO above, collectives not named here end up with
                 # no algorithm and fail with ncclInvalidUsage. Re-enable Ring and
                 # Tree for all collectives, then pin AllReduce to Tree.
-                "NCCL_ALGO": "ring,tree;allreduce:tree",
-                "NCCL_NTHREADS": "1",
-                "NCCL_SOCKET_NTHREADS": "1",
+                "NCCL_ALGO": "nvls,ring,tree;allreduce:tree",
             }
         )
 

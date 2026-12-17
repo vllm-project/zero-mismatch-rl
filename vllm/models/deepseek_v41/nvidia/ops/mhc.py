@@ -6,6 +6,7 @@ from functools import cache, partial
 from typing import TYPE_CHECKING, cast
 
 import torch
+from vllm import envs
 
 from vllm.config import VllmConfig
 from vllm.distributed import get_tp_group
@@ -49,6 +50,8 @@ _ampere_all_reduce: "AmpereAllReduce | None" = None
 
 
 def supports_mhc_overlap(vllm_config: VllmConfig) -> bool:
+    if envs.VLLM_BATCH_INVARIANT:
+        return False
     """Check kernel requirements and safety of sharing the coefficient stream."""
     config = vllm_config.model_config.hf_config
     # DeepGEMM's prenorm kernel requires K % 64 == 0, N % 8 == 0, and N <= 32.
@@ -81,6 +84,8 @@ SM90_MHC_ALL_REDUCE_MAX_TOKENS = 12
 
 @cache
 def ampere_mhc_max_tokens() -> int:
+    if envs.VLLM_BATCH_INVARIANT:
+        return 0
     """The most rows an mHC boundary takes the SM80 CuTe DSL kernels for:
     all of them on SM80, small decode batches on SM90, none elsewhere."""
     # Imported here: the specialized_decode package imports this module.
@@ -310,6 +315,8 @@ def mhc_pre_delayed_ampere(
 
 
 def supports_mhc_all_reduce(vllm_config: VllmConfig) -> bool:
+    if envs.VLLM_BATCH_INVARIANT:
+        return False
     """Whether the mHC boundaries fuse the TP all-reduce (`AllReduceMHC`):
     at TP4 on SM100, whose overlap path it serves, and at TP8 on SM90, where
     the boundaries of the SM80 kernels' path take it; both need NVLink
@@ -530,6 +537,8 @@ def mhc_pre_delayed_overlap(
 def mhc_boundary_weight(
     hidden_size: int, hc_mult: int, device: torch.device
 ) -> torch.Tensor | None:
+    if envs.VLLM_BATCH_INVARIANT:
+        return None
     """An empty `prepare_boundary_weight` buffer, or None where the CuTe DSL mHC
     boundary (`mhc_boundary.py`) cannot run."""
     if not (current_platform.is_device_capability_family(100) and has_cutedsl()):

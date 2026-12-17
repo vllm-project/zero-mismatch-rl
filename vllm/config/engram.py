@@ -189,11 +189,16 @@ class EngramConfig:
     ) -> None:
         """Share host tables by default wherever the model supports them."""
         if self.dp_shared_memory is None:
+            has_pcp_sharing = (
+                parallel_config.prefill_context_parallel_size > 1
+                and model_config is not None
+                and model_config.architecture == "DeepseekV41ForCausalLM"
+            )
             self.dp_shared_memory = (
                 self.cpu_offload
                 and not self.use_thp
                 and not self.peer_group_size
-                and parallel_config.data_parallel_size > 1
+                and (parallel_config.data_parallel_size > 1 or has_pcp_sharing)
                 and not parallel_config.enable_elastic_ep
                 and (
                     model_config is None
@@ -201,11 +206,26 @@ class EngramConfig:
                 )
             )
 
-    def verify_parallel_config(self, parallel_config: "ParallelConfig") -> None:
+    def verify_parallel_config(
+        self,
+        parallel_config: "ParallelConfig",
+        model_config: "ModelConfig | None" = None,
+    ) -> None:
         """Reject unsupported embedding parallel topologies."""
         if self.dp_shared_memory:
-            if parallel_config.data_parallel_size <= 1:
-                raise ValueError("dp_shared_memory requires data_parallel_size > 1.")
+            pcp_supported = (
+                parallel_config.prefill_context_parallel_size > 1
+                and (
+                    model_config is None
+                    or model_config.architecture == "DeepseekV41ForCausalLM"
+                )
+            )
+            if parallel_config.data_parallel_size <= 1 and not pcp_supported:
+                raise ValueError(
+                    "dp_shared_memory requires data_parallel_size > 1 "
+                    "(or prefill_context_parallel_size > 1 for "
+                    "DeepseekV41ForCausalLM)."
+                )
             if parallel_config.enable_elastic_ep:
                 raise ValueError("dp_shared_memory is not supported with elastic EP.")
         if (

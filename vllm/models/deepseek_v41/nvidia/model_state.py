@@ -8,6 +8,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed.parallel_state import get_dp_group, get_pcp_group, get_pp_group
@@ -331,12 +332,16 @@ class DeepseekV41ModelState(DefaultModelState):
         if self.decoder_replay_layers is not None:
             params = new_req_data.sampling_params
             self._keeps_rows_np[req_index] = (
-                params is not None
-                and (
-                    params.prompt_logprobs is not None
-                    or params.prompt_logprob_token_ids is not None
+                envs.VLLM_BATCH_INVARIANT
+                or (
+                    params is not None
+                    and (
+                        params.prompt_logprobs is not None
+                        or params.prompt_logprob_token_ids is not None
+                    )
                 )
-            ) or self.vllm_config.aux_output_config.enable_return_routed_experts
+                or self.vllm_config.aux_output_config.enable_return_routed_experts
+            )
 
     def prepare_inputs(
         self, input_batch: InputBatch, req_states: RequestState
@@ -555,7 +560,11 @@ class DeepseekV41ModelState(DefaultModelState):
         idx_mapping_np = input_batch.idx_mapping_np[:num_reqs]
         query_lens = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])
         seq_lens = input_batch.seq_lens_cpu_upper_bound[:num_reqs].numpy()
-        keeps_rows = self._keeps_rows_np[idx_mapping_np]
+        keeps_rows = (
+            np.ones(num_reqs, dtype=np.bool_)
+            if envs.VLLM_BATCH_INVARIANT
+            else self._keeps_rows_np[idx_mapping_np]
+        )
         pcp = input_batch.pcp
         num_padded: int | None = None
         if pcp is not None:

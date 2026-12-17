@@ -29,6 +29,9 @@ class DeepGemmMxfp8BmmLinearKernel(Mxfp8LinearKernel):
     def is_supported(
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
+        from vllm import envs
+        if envs.VLLM_BI_CROSS_ARCH:
+            return False, "DeepGEMM MXFP8 BMM disabled under VLLM_BI_CROSS_ARCH."
         if not current_platform.is_cuda() or not is_deep_gemm_supported():
             return False, "DeepGEMM BMM requires a supported CUDA device."
         if not current_platform.is_device_capability_family(100):

@@ -818,6 +818,9 @@ class DiffusionGemmaModelForBlockDiffusionConfig(VerifyAndUpdateConfig):
 
 def _indexer_sparse_logits_supported(vllm_config: "VllmConfig") -> bool:
     """Whether to enable candidate-only indexer scoring by default."""
+    from vllm import envs
+    if envs.VLLM_BI_CROSS_ARCH:
+        return False
     from vllm.platforms import current_platform
 
     hf_config = vllm_config.model_config.hf_text_config

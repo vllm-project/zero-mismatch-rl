@@ -226,10 +226,36 @@ def _flashinfer_mxfp8_quantize():
     from vllm.platforms import current_platform
     from vllm.utils.flashinfer import has_flashinfer
 
+    from vllm import envs
+    if envs.VLLM_BI_CROSS_ARCH:
+        return None
     if current_platform.has_device_capability(100) and has_flashinfer():
         from flashinfer import mxfp8_quantize
 
         return mxfp8_quantize
+    return None
+
+
+@functools.cache
+def _cuda_mxfp8_quantize():
+    """Single-launch exact IEEE-754 CUDA MXFP8 quantizer (SM90/SM100) if built."""
+    import importlib
+
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_cuda():
+        return None
+    for mod_name in (
+        "vllm.block32_mxfp4_grouped_mm_sm90",
+        "vllm.block32_mxfp4_grouped_mm_sm100",
+    ):
+        try:
+            mod = importlib.import_module(mod_name)
+            fn = getattr(mod, "mxfp8_e4m3_quantize", None)
+            if fn is not None:
+                return fn
+        except ImportError:
+            pass
     return None
 
 
@@ -251,6 +277,19 @@ def _mxfp8_e4m3_quantize_impl(
         if x_scales.ndim == 1 and x.ndim == 2 and not is_sf_swizzled_layout:
             x_scales = x_scales.view(x.size(0), -1)
         return x_q, x_scales
+
+    # SM90 CUDA: single-launch IEEE-754 exact CUDA kernel matching
+    # `_mxfp8_e4m3_quantize_torch` bit-for-bit without multi-pass launch fanout.
+    if (
+        not is_sf_swizzled_layout
+        and x.is_cuda
+        and x.dim() >= 1
+        and x.shape[-1] % MXFP8_BLOCK_SIZE == 0
+        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        cuda_quant = _cuda_mxfp8_quantize()
+        if cuda_quant is not None:
+            return cuda_quant(x)
 
     # ROCm: a single fused Triton kernel beats the multi-pass torch path for the
     # common 2D, non-swizzled activation-quant case (used by the native MX

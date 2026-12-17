@@ -115,6 +115,7 @@ class FusedIndexerQRopeQuantTritonKernel(
         FP8_MAX: tl.constexpr = 448.0,
         USE_FNUZ: tl.constexpr = False,
         USE_EXPLICIT_FMA: tl.constexpr = False,
+        XARCH_MODE: tl.constexpr = False,
     ):
         # Layout matches the unfused reference (DeepseekV4ScalingRotaryEmbedding
         # + per_token_group_quant_fp8): GPT-J interleaved RoPE applied to the
@@ -161,7 +162,12 @@ class FusedIndexerQRopeQuantTritonKernel(
             x_nope = tl.load(base_ptr + nope_offset).to(tl.float32)
             amax = tl.maximum(amax, tl.max(tl.abs(x_nope)))
         index_q_scale = tl.div_rn(tl.maximum(amax, 1e-4), FP8_MAX)
-        index_q_scale = tl.math.exp2(tl.math.ceil(tl.math.log2(index_q_scale)))
+        if XARCH_MODE:
+            u_bits = index_q_scale.to(tl.int32, bitcast=True)
+            exp_i = tl.minimum(tl.maximum(((u_bits + 0x007FFFFF) >> 23) - 127, -126), 126)
+            index_q_scale = ((exp_i + 127) << 23).to(tl.float32, bitcast=True)
+        else:
+            index_q_scale = tl.math.exp2(tl.math.ceil(tl.math.log2(index_q_scale)))
 
         # Store quantized values to index_q_fp8. FNUZ (e4m3fnuz) on gfx942, OCP
         # (e4m3fn) elsewhere -- matches the K cache.
@@ -305,6 +311,7 @@ class FusedIndexerQRopeQuantTritonKernel(
             FP8_MAX=fp8_max,
             USE_FNUZ=use_fnuz,
             USE_EXPLICIT_FMA=current_platform.is_rocm(),
+            XARCH_MODE=bool(__import__("vllm.envs", fromlist=["VLLM_BI_CROSS_ARCH"]).VLLM_BI_CROSS_ARCH),
             enable_fp_fusion=True,
             num_warps=1,
         )

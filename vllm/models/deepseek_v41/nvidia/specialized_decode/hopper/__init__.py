@@ -36,6 +36,9 @@ HOPPER_CAPABILITY = 90
 
 def is_hopper() -> bool:
     """Whether the current device is an SM90 GPU."""
+    from vllm import envs
+    if envs.VLLM_BI_CROSS_ARCH:
+        return False
     if not current_platform.is_cuda():
         return False
     capability = current_platform.get_device_capability()

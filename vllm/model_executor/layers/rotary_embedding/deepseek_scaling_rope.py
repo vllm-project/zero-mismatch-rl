@@ -101,6 +101,20 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbeddingBase):
         return inv_freq
 
     def _compute_cos_sin_cache(self) -> torch.Tensor:
+        from vllm import envs
+        if envs.VLLM_BI_CROSS_ARCH:
+            orig_dev = self._compute_inv_freq(self.scaling_factor).device
+            with torch.device("cpu"):
+                inv_freq = self._compute_inv_freq(self.scaling_factor).to(torch.float64)
+            t = torch.arange(
+                int(self.max_position_embeddings * self.scaling_factor),
+                device="cpu",
+                dtype=torch.float64,
+            )
+            freqs = torch.outer(t, inv_freq)
+            cos = (freqs.cos() * float(self.mscale)).to(torch.float32)
+            sin = (freqs.sin() * float(self.mscale)).to(torch.float32)
+            return torch.cat((cos, sin), dim=-1).to(device=orig_dev)
         inv_freq = self._compute_inv_freq(self.scaling_factor)
         t = torch.arange(
             self.max_position_embeddings * self.scaling_factor,
@@ -242,6 +256,20 @@ class DeepseekV4ScalingRotaryEmbedding(DeepseekScalingRotaryEmbedding):
         self.register_buffer("cos_sin_cache", cache_fp32, persistent=False)
 
     def _compute_cos_sin_cache(self) -> torch.Tensor:
+        from vllm import envs
+        if envs.VLLM_BI_CROSS_ARCH:
+            orig_dev = self._compute_inv_freq(self.scaling_factor).device
+            with torch.device("cpu"):
+                inv_freq = self._compute_inv_freq(self.scaling_factor).to(torch.float64)
+            t = torch.arange(
+                int(self.max_position_embeddings * self.scaling_factor),
+                device="cpu",
+                dtype=torch.float64,
+            )
+            freqs = torch.outer(t, inv_freq)
+            cos = (freqs.cos() * float(self.mscale)).to(torch.float32)
+            sin = (freqs.sin() * float(self.mscale)).to(torch.float32)
+            return torch.cat((cos, sin), dim=-1).to(device=orig_dev)
         inv_freq = self._compute_inv_freq(self.scaling_factor)
         t = torch.arange(
             self.max_position_embeddings * self.scaling_factor,

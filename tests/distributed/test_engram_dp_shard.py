@@ -169,6 +169,7 @@ def test_engram_group_creation_honors_model_and_options(
         "_TP",
         "_ETP",
         "_ENGRAM_DP",
+        "_ENGRAM_SHM",
         "_DCP",
         "_PCP",
         "_PP",

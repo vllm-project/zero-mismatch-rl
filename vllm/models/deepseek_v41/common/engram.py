@@ -38,6 +38,7 @@ from vllm.distributed import (
     get_dp_group,
     get_engram_dp_group,
     get_engram_dp_size,
+    get_engram_shm_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
@@ -933,8 +934,18 @@ class DPSharedEngramStorage:
     def load_weight(
         self, param: torch.nn.Parameter, loaded_weight: torch.Tensor
     ) -> None:
+        error = None
         if self.group.rank_in_group == 0:
-            _engram_head_shard_weight_loader(param, loaded_weight)
+            try:
+                _engram_head_shard_weight_loader(param, loaded_weight)
+            except Exception as exc:
+                error = describe_error(exc)
+        error = self.group.broadcast_object(error)
+        if error is not None:
+            raise RuntimeError(
+                f"Engram shared-memory weight load failed on leader rank "
+                f"{self.group.ranks[0]}: {error}"
+            )
         # Read order may differ across ranks. Equal load counts ensure all shared
         # weights are ready after the last weight-loader call returns.
         torch.distributed.barrier(group=self.group.cpu_group)
@@ -950,24 +961,50 @@ class DPSharedEngramStorage:
         return self._views
 
 
+def _engram_shared_memory_group() -> GroupCoordinator | None:
+    """Return the node-local group used solely for read-only host-table sharing.
+
+    Prefers ``_ENGRAM_SHM`` (created when ``PCP > 1`` expands sharing beyond
+    ``_ENGRAM_DP``), otherwise falls back to ``get_engram_dp_group()``.
+    """
+    shm_group = get_engram_shm_group()
+    return shm_group if shm_group is not None else get_engram_dp_group()
+
+
 def can_share_engram_tables(layout: EngramLayout, block_size: int = 32) -> bool:
-    """Whether co-located DP replicas exist and can hold the full tables."""
-    if get_engram_dp_size() == 1:
+    """Whether co-located DP/PCP replicas exist and can hold the full tables."""
+    shm_group = get_engram_shm_group()
+    group = shm_group if shm_group is not None else get_engram_dp_group()
+    dp_size = get_engram_dp_size()
+    shm_size = shm_group.world_size if shm_group is not None else dp_size
+    if shm_size <= 1:
         logger.warning_once(
-            "Engram DP replicas are not co-located on one node; "
+            "Engram DP/PCP replicas are not co-located on one node; "
             "storing the offloaded tables per rank instead of sharing them."
         )
         return False
     num_bytes = sum(layout.num_embeddings) * (
         layout.row_bytes + layout.head_dim // block_size
     )
-    group = get_engram_dp_group()
     assert group is not None
     # Only the leader allocates, so every replica follows its check. /dev/shm
     # must fit even where cuMem will, since it is the fallback.
     error = _shm_shortfall(num_bytes) if group.rank_in_group == 0 else None
     error = group.broadcast_object(error)
     if error is not None:
+        if shm_group is not None and dp_size == 1:
+            # Fail closed when PCP sharing has no node-local DP-sharding
+            # fallback: silently reverting would allocate `shm_size` full
+            # private copies on this node and risk exhausting host RAM.
+            raise RuntimeError(
+                f"Engram node-local PCP/DP shared-memory preflight failed for "
+                f"group_ranks={group.ranks} (size={shm_size}, "
+                f"table_bytes={num_bytes / 2**30:.2f} GiB): {error}. "
+                f"Refusing to silently fall back to {shm_size} private host "
+                f"copies (~{shm_size * num_bytes / 2**30:.2f} GiB raw). "
+                "Increase /dev/shm (or available host RAM), or explicitly set "
+                "engram_config.dp_shared_memory=False."
+            )
         logger.warning_once(
             "Sharding the offloaded Engram tables across DP replicas: %s", error
         )
@@ -1052,12 +1089,15 @@ class ParallelEngramEmbedding(nn.Module):
         if dp_shared_memory:
             if not cpu_offload:
                 raise ValueError("dp_shared_memory requires cpu_offload=True")
-            if self.dp_size <= 1:
+            shm_group = get_engram_shm_group()
+            shm_size = shm_group.world_size if shm_group is not None else self.dp_size
+            if shm_size <= 1:
                 raise ValueError(
-                    "dp_shared_memory requires a node-local Engram DP "
-                    f"group with size > 1; effective Engram DP size is {self.dp_size}. "
+                    "dp_shared_memory requires a node-local Engram shared-memory "
+                    f"group with size > 1; effective Engram DP size is {self.dp_size} "
+                    f"(shared group size is {shm_size}). "
                     "Check that the node layout and rank placement allow complete "
-                    "DP replicas to be co-located."
+                    "DP/PCP replicas with matching PP/TP shards to be co-located."
                 )
             self.dp_size = 1
         # GPU tables split rows over the DP group and every rank reads its own
@@ -1134,16 +1174,22 @@ class ParallelEngramEmbedding(nn.Module):
             # The ue8m0 encoding of scale 1.0 is exponent byte 127.
             set_weight_attrs(self.weight_scale_inv, {"dummy_weight_value": 127})
             logger.info(
-                "Engram table offloaded to pinned host memory: %d rows x %d, "
-                "%.2f GiB %s",
+                "Engram table offloaded to pinned host memory: %d rows x %d "
+                "(rows=[%d, %d), heads=[%d, %d)), %.2f GiB %s",
                 self.part_num_embeddings,
                 dim,
+                self.vocab_start_idx,
+                self.vocab_end_idx,
+                self.head_start,
+                head_end,
                 self.part_num_embeddings
                 * (self.row_bytes + dim // block_size)
                 / 1024**3,
                 "per rank"
                 if self._shared_memory is None
-                else "shared across DP replicas via "
+                else f"shared across group {self._shared_memory.group.ranks} "
+                f"(rank_in_group={self._shared_memory.group.rank_in_group}/"
+                f"{self._shared_memory.group.world_size}) via "
                 + (
                     ("HIP VMM" if current_platform.is_rocm() else "cuMem")
                     if self._shared_memory.huge_pages
@@ -1192,7 +1238,7 @@ class ParallelEngramEmbedding(nn.Module):
                 buffer[values : values + rows * scale_dim].view(rows, scale_dim),
             )
         if self.dp_shared_memory:
-            group = get_engram_dp_group()
+            group = _engram_shared_memory_group()
             assert group is not None
             storage = DPSharedEngramStorage(
                 self.part_num_embeddings,
@@ -1933,6 +1979,24 @@ class Engram(nn.Module):
         output = torch.empty_like(hidden_states)
         if num_tokens == 0:
             return output
+
+        from vllm import envs
+        if envs.VLLM_BI_CROSS_ARCH:
+            from vllm.model_executor.kernels.batch_invariant import (
+                engram_post_wkv_xarch,
+            )
+
+            return engram_post_wkv_xarch(
+                hidden_states,
+                kv,
+                self.q_weight,
+                self.k_weight,
+                token_mask,
+                num_kv_tokens,
+                self.eps,
+                self.clamp_value,
+                output,
+            )
 
         block_size = triton.next_power_of_2(dim)
         num_warps = 8 if block_size >= 2048 else 4

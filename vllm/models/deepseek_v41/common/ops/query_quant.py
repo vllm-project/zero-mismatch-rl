@@ -147,6 +147,9 @@ def fused_q_kv_rmsnorm_quant(
 
 def can_fuse_query_quant(linears: list[torch.nn.Module]) -> bool:
     """Require both local projections to use the same MXFP8 activation ABI."""
+    from vllm import envs
+    if envs.VLLM_BI_CROSS_ARCH:
+        return False
     if not current_platform.is_cuda():
         return False
     from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (

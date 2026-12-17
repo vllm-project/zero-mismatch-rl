@@ -48,6 +48,10 @@ if TYPE_CHECKING:
 
 
 class DeepseekV4FlashInferMLASparseBackend(DeepseekV4SparseMLABackend):
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
     """FlashInfer backend using the DSv4 sparse metadata/cache layout.
 
     Inherits the base and backend reuses its`DeepseekV4SparseMLAMetadataBuilder`

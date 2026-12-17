@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import torch
+import vllm.envs as envs
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -35,6 +36,10 @@ from vllm.utils.flashinfer import has_flashinfer
 
 
 class TrtLlmMxfp4ExpertsBase:
+    @staticmethod
+    def _supports_batch_invariance() -> bool:
+        return not envs.VLLM_BI_CROSS_ARCH
+
     """MXFP4 TRTLLM-Gen MoE kernels. Shared base for modular and monolithic."""
 
     kept_constants: tuple[str, ...] = ("gemm1_alpha", "gemm1_beta", "gemm1_clamp_limit")
@@ -242,6 +247,7 @@ class TrtLlmMxfp4ExpertsMonolithic(
                 device=hidden_states.device,
             )
 
+        use_bi_finalize = bool(envs.VLLM_BATCH_INVARIANT and not defer)
         flashinfer_output = trtllm_fp4_block_scale_moe(
             routing_logits=router_logits,
             routing_bias=e_score_correction_bias,
@@ -268,12 +274,23 @@ class TrtLlmMxfp4ExpertsMonolithic(
             local_num_experts=self.local_num_experts,
             routed_scaling_factor=routed_scaling_factor,
             routing_method_type=self.routing_method_type,
-            do_finalize=not defer,
+            do_finalize=(not defer) and (not use_bi_finalize),
             activation_type=self._flashinfer_activation_type(activation),
             tune_max_num_tokens=fi_moe_largest_bucket(self.moe_config),
-            output=finalized_output,
+            output=None if use_bi_finalize else finalized_output,
             routing_replay_out=routing_replay_out,
         )
+        if use_bi_finalize:
+            import vllm._vllm_fixed_rank_sum_C as _frs
+            assert finalized_output is not None
+            _frs.bi_trtllm_finalize_into(
+                flashinfer_output[0],
+                flashinfer_output[1],
+                flashinfer_output[2],
+                finalized_output,
+                self.topk,
+            )
+            return finalized_output
         routed_output = convert_flashinfer_moe_output(
             flashinfer_output,
             do_finalize=not defer,
@@ -378,6 +395,7 @@ class TrtLlmMxfp4ExpertsModularBase(TrtLlmMxfp4ExpertsBase, mk.FusedMoEExpertsMo
         """Finalize into `output`, or stop after GEMM2 when it is None."""
         from flashinfer import trtllm_fp4_block_scale_routed_moe
 
+        use_bi_finalize = bool(envs.VLLM_BATCH_INVARIANT and output is not None)
         flashinfer_output = trtllm_fp4_block_scale_routed_moe(
             topk_ids=(topk_ids, topk_weights),
             routing_bias=None,
@@ -406,12 +424,22 @@ class TrtLlmMxfp4ExpertsModularBase(TrtLlmMxfp4ExpertsBase, mk.FusedMoEExpertsMo
             # Modular kernel receives pre-routed tokens, so routing is already
             # done. Use Renormalize as a safe default the TRTLLM kernel supports.
             routing_method_type=RoutingMethodType.Renormalize,
-            do_finalize=output is not None,
+            do_finalize=(output is not None) and (not use_bi_finalize),
             enable_pdl=True,
             activation_type=self._flashinfer_activation_type(activation),
-            output=output,
+            output=None if use_bi_finalize else output,
             tune_max_num_tokens=fi_moe_largest_bucket(self.moe_config),
         )
+        if use_bi_finalize:
+            import vllm._vllm_fixed_rank_sum_C as _frs
+            _frs.bi_trtllm_finalize_into(
+                flashinfer_output[0],
+                flashinfer_output[1],
+                flashinfer_output[2],
+                output,
+                topk,
+            )
+            return None
         if output is not None:
             return None
         routed_output = convert_flashinfer_moe_output(

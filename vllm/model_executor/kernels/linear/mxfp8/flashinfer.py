@@ -3,6 +3,8 @@
 
 import torch
 
+import vllm.envs as envs
+
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
@@ -159,6 +161,9 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
 
 
 class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return envs.VLLM_BI_MXFP8_GEMM != 'k32'
     """MXFP8 W8A8 GEMM via FlashInfer CuTe-DSL (SM100/SM103)."""
 
     supports_pre_processed_weights = True

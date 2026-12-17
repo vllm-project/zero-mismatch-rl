@@ -219,6 +219,10 @@ class PrepareUniformDecodeKernel(
 
 class DeepseekV32IndexerBackend(AttentionBackend):
     @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
+    @classmethod
     def supports_pcp(cls) -> bool:
         return True
 

@@ -112,8 +112,9 @@ from vllm.model_executor.kernels.linear.mxfp8 import (
     Mxfp8LinearKernel,
     Mxfp8LinearLayerConfig,
 )
-from vllm.model_executor.kernels.linear.mxfp8.aiter_flydsl import (
+from vllm.model_executor.kernels.linear.mxfp8.aiter import (
     AiterFlyDSLMxfp8LinearKernel,
+    AiterTritonMxfp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp8.b12x import (
     B12xMxfp8LinearKernel,
@@ -385,6 +386,8 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
         AiterPerTokenFp8ScaledMMLinearKernel,
         AiterPreshuffledPerTokenFp8ScaledMMLinearKernel,
         AiterTritonPerTensorFp8ScaledMMLinearKernel,
+        AiterFlyDSLMxfp8LinearKernel,
+        AiterTritonMxfp8LinearKernel,
         AiterMxfp4LinearKernel,
     },
     "machete": {
@@ -591,8 +594,11 @@ _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
 }
 
 # in priority/performance order (when available)
+from vllm.model_executor.kernels.linear.mxfp8.batch_invariant import BatchInvariantMxfp8LinearKernel
+
 _POSSIBLE_MXFP8_KERNELS: dict[PlatformEnum, list[type[Mxfp8LinearKernel]]] = {
     PlatformEnum.CUDA: [
+        BatchInvariantMxfp8LinearKernel,
         FlashInferCutedslMxfp8LinearKernel,
         FlashInferCutlassMxfp8LinearKernel,
         MarlinMxfp8LinearKernel,
@@ -603,11 +609,9 @@ _POSSIBLE_MXFP8_KERNELS: dict[PlatformEnum, list[type[Mxfp8LinearKernel]]] = {
         TorchMxFp8LinearKernel,
     ],
     PlatformEnum.ROCM: [
-        # AITER's FlyDSL GEMM; can_implement() claims only the (N, K) shapes
-        # AITER has tuned, the rest fall through to the next kernel. Kept out
-        # of the "aiter" --linear-backend set, which would leave those shapes
-        # without a kernel.
+        # AITER FlyDSL, then AITER Triton: each claims only its tuned (N, K).
         AiterFlyDSLMxfp8LinearKernel,
+        AiterTritonMxfp8LinearKernel,
         # Native CDNA4 (gfx950) MX linear; is_supported() gates to gfx95x and
         # falls through to BF16 emulation (hipBLASLt) elsewhere / on regression.
         RocmDotScaledMxfp8LinearKernel,
@@ -1100,7 +1104,12 @@ def init_mxfp8_linear_kernel(
     possible: list[type[Mxfp8LinearKernel]]
     if bmm_batch_size is not None:
         possible = (
-            [DeepGemmMxfp8BmmLinearKernel, EmulationMxfp8LinearKernel]
+            (
+                [BatchInvariantMxfp8LinearKernel]
+                if envs.VLLM_BI_CROSS_ARCH
+                else []
+            )
+            + [DeepGemmMxfp8BmmLinearKernel, EmulationMxfp8LinearKernel]
             if current_platform.is_cuda()
             else []
         )
@@ -1114,6 +1123,8 @@ def init_mxfp8_linear_kernel(
     ):
         possible = prioritize_humming(possible)
         possible = [k for k in possible if k.supports_batch_invariance()]
+        if BatchInvariantMxfp8LinearKernel in possible:
+            possible = [BatchInvariantMxfp8LinearKernel] + [k for k in possible if k is not BatchInvariantMxfp8LinearKernel]
 
     # Apply --linear-backend filtering when set.
     possible = _resolve_backend_kernels(

@@ -156,6 +156,14 @@ def should_nccl_symm_mem_allreduce(world_size: int, input_tensor: torch.Tensor) 
     return world_size > NCCL_SYMM_MEM_ALL_REDUCE_CONFIG["always_use_above_world_size"]
 
 
+def should_nccl_symm_mem_ag() -> bool:
+    """AllGather/AllGatherV performs zero FP arithmetic (pure byte copy)."""
+    from vllm.distributed.device_communicators.pynccl_allocator import (
+        is_symmetric_memory_enabled,
+    )
+    return is_symmetric_memory_enabled()
+
+
 def should_nccl_symm_mem_ag_rs() -> bool:
     """Check whether NCCL symmetric memory should be used for
     AllGather / ReduceScatter collectives."""

@@ -10,16 +10,20 @@ it applies the new files there and copies that whole part into the model.
 
 import bisect
 import contextlib
+import hashlib
 import json
 import math
+import struct
 import time
-from collections.abc import Iterable
+import zlib
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
 import torch
 from safetensors import SafetensorError, safe_open
+from safetensors.torch import load as safetensors_load
 from safetensors.torch import save
 
 from vllm.config.weight_transfer import WeightTransferConfig
@@ -49,15 +53,189 @@ __all__ = [
     "SparseDiskWeightTransferEngine",
     "SparseDiskWeightTransferInitInfo",
     "SparseDiskWeightTransferUpdateInfo",
+    "diff_sparse_patches",
     "patch_file",
     "save_sparse_patches",
 ]
 
 _FORMAT = "sparse_disk/1"
-# Same-size integer views, so patches are copied bit for bit whatever the dtype.
+_FORMAT_V2 = "sparse_disk/2"
+_COMPRESSED_MAGIC = b"SDZ1"
+_CODEC_ZSTD = 1
+_CODEC_ZLIB = 2
+# Same-size integer views, so patches are copied/XORed bit for bit whatever the dtype.
 _INT_VIEWS = {1: torch.int8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 # Most patch elements mapped to the host copy at a time.
 _APPLY_CHUNK = 1 << 24
+
+try:
+    import zstandard as _zstd  # type: ignore[import-not-found]
+except ImportError:
+    _zstd = None
+
+
+def _compress_payload(
+    raw: bytes, compression: str, level: int = 3
+) -> bytes:
+    if compression == "none":
+        return raw
+    if compression == "auto":
+        compression = "zstd" if _zstd is not None else "zlib"
+    if compression == "zstd":
+        if _zstd is None:
+            raise RuntimeError(
+                "compression='zstd' requires the `zstandard` package."
+            )
+        body = _zstd.ZstdCompressor(level=level).compress(raw)
+        return _COMPRESSED_MAGIC + bytes([_CODEC_ZSTD]) + body
+    if compression == "zlib":
+        body = zlib.compress(raw, level=min(level, 6))
+        return _COMPRESSED_MAGIC + bytes([_CODEC_ZLIB]) + body
+    raise ValueError(
+        f"Unsupported sparse_disk compression {compression!r}; "
+        "expected 'none', 'auto', 'zstd', or 'zlib'"
+    )
+
+
+class _InMemoryPatchReader:
+    """Safetensors reader matching `safe_open`'s `.metadata()` / `.get_tensor()`
+    interface for compressed patch files decompressed in memory."""
+
+    def __init__(self, raw: bytes) -> None:
+        if len(raw) < 8:
+            raise ValueError("truncated safetensors payload")
+        header_len = struct.unpack("<Q", raw[:8])[0]
+        if 8 + header_len > len(raw):
+            raise ValueError("corrupt safetensors header length")
+        header = json.loads(raw[8 : 8 + header_len].decode("utf-8"))
+        self._metadata: dict[str, str] = header.get("__metadata__") or {}
+        self._tensors = safetensors_load(raw)
+
+    def metadata(self) -> dict[str, str]:
+        return self._metadata
+
+    def get_tensor(self, name: str) -> torch.Tensor:
+        return self._tensors[name]
+
+
+@contextlib.contextmanager
+def _open_patch_file(path: Path) -> Iterator[Any]:
+    """Open either a raw safetensors patch file (zero-copy `safe_open`) or a
+    compressed `SDZ1` patch file (decompressed in memory)."""
+    with open(path, "rb") as f:
+        magic = f.read(5)
+    if len(magic) == 5 and magic[:4] == _COMPRESSED_MAGIC:
+        codec = magic[4]
+        compressed = path.read_bytes()[5:]
+        if codec == _CODEC_ZSTD:
+            if _zstd is None:
+                raise RuntimeError(
+                    f"{path}: zstd-compressed patch requires `zstandard`."
+                )
+            raw = _zstd.ZstdDecompressor().decompress(compressed)
+        elif codec == _CODEC_ZLIB:
+            raw = zlib.decompress(compressed)
+        else:
+            raise ValueError(f"{path}: unknown compression codec {codec}")
+        yield _InMemoryPatchReader(raw)
+        return
+    with safe_open(path, framework="pt") as f:
+        yield f
+
+
+def _tensor_sha256(t: torch.Tensor) -> str:
+    flat = t.detach().contiguous().reshape(-1).view(torch.uint8).cpu()
+    return hashlib.sha256(flat.numpy().tobytes()).hexdigest()
+
+
+def diff_sparse_patches(
+    base_state: Mapping[str, torch.Tensor],
+    new_state: Mapping[str, torch.Tensor],
+    *,
+    mode: Literal["replace", "xor"] = "xor",
+    block_bytes: int = 32,
+    frozen_prefixes: tuple[str, ...] = (),
+) -> tuple[list[SparseWeightPatch], dict[str, str], dict[str, str]]:
+    """Compute checkpoint-coordinate `SparseWeightPatch` entries between
+    `base_state` and `new_state` in raw bit space.
+
+    When `mode="xor"`, patch values store `old_bits ^ new_bits` (reinterpreted
+    in the tensor's dtype) so low-bit-flip RL weight updates compress far more
+    compactly under Zstd/zlib while remaining strictly bit-exact.
+
+    When `block_bytes` is a multiple of a tensor's element size (e.g. `32`
+    bytes for K=32 MXFP8/MXFP4 blocks), dirty elements are coalesced to
+    block boundaries; tensors whose names contain any prefix in
+    `frozen_prefixes` are skipped.
+
+    Returns `(patches, base_sha256, target_sha256)`.
+    """
+    if mode not in ("replace", "xor"):
+        raise ValueError(f"Unsupported diff mode {mode!r}; expected 'replace' or 'xor'")
+    if block_bytes <= 0:
+        raise ValueError(f"block_bytes must be positive, got {block_bytes}")
+
+    patches: list[SparseWeightPatch] = []
+    base_digests: dict[str, str] = {}
+    target_digests: dict[str, str] = {}
+
+    for name, new_t in new_state.items():
+        if any(prefix in name for prefix in frozen_prefixes):
+            continue
+        if name not in base_state:
+            raise KeyError(f"Tensor {name!r} missing from base_state")
+        base_t = base_state[name]
+        if base_t.shape != new_t.shape or base_t.dtype != new_t.dtype:
+            raise ValueError(
+                f"Tensor {name!r} mismatch: "
+                f"base=({tuple(base_t.shape)}, {base_t.dtype}) "
+                f"vs new=({tuple(new_t.shape)}, {new_t.dtype})"
+            )
+        elem_size = new_t.element_size()
+        if elem_size not in _INT_VIEWS:
+            raise ValueError(f"Unsupported element size {elem_size} for {name!r}")
+
+        int_dt = _INT_VIEWS[elem_size]
+        b_flat = base_t.detach().contiguous().view(-1).view(int_dt)
+        n_flat = new_t.detach().contiguous().view(-1).view(int_dt)
+        xor_flat = torch.bitwise_xor(b_flat, n_flat)
+        if not bool((xor_flat != 0).any()):
+            continue
+
+        base_digests[name] = _tensor_sha256(base_t)
+        target_digests[name] = _tensor_sha256(new_t)
+
+        n_elems = int(n_flat.numel())
+        elems_per_block = block_bytes // elem_size
+        if (
+            elems_per_block > 1
+            and block_bytes % elem_size == 0
+            and n_elems % elems_per_block == 0
+        ):
+            dirty_blocks = (xor_flat.view(-1, elems_per_block) != 0).any(dim=1)
+            dirty_block_idx = torch.nonzero(dirty_blocks, as_tuple=False).squeeze(1)
+            offsets = torch.arange(
+                elems_per_block, device=dirty_block_idx.device, dtype=torch.int64
+            )
+            indices = (
+                dirty_block_idx.to(torch.int64).unsqueeze(1) * elems_per_block
+                + offsets.unsqueeze(0)
+            ).reshape(-1)
+        else:
+            indices = torch.nonzero(xor_flat != 0, as_tuple=False).squeeze(1)
+
+        index_dtype = torch.int64 if n_elems > 2**31 else torch.int32
+        idx_out = indices.to(index_dtype)
+        vals_int = xor_flat[indices] if mode == "xor" else n_flat[indices]
+        patches.append(
+            SparseWeightPatch(
+                name=name,
+                indices=idx_out.cpu(),
+                values=vals_int.view(new_t.dtype).cpu(),
+                full_shape=tuple(new_t.shape),
+            )
+        )
+    return patches, base_digests, target_digests
 
 
 def _numel(box: "Box") -> int:
@@ -70,15 +248,30 @@ def patch_file(patch_dir: str | Path, version: int) -> Path:
 
 
 def save_sparse_patches(
-    patches: Iterable[SparseWeightPatch], patch_dir: str | Path, version: int
+    patches: Iterable[SparseWeightPatch],
+    patch_dir: str | Path,
+    version: int,
+    *,
+    mode: Literal["replace", "xor"] = "replace",
+    compression: Literal["none", "auto", "zstd", "zlib"] = "none",
+    compress_level: int = 3,
+    base_sha256: Mapping[str, str] | None = None,
+    target_sha256: Mapping[str, str] | None = None,
 ) -> Path:
     """Write `version`'s patches, the changes from `version - 1`, to `patch_dir`.
 
-    Patch values overwrite the checkpoint values at their flat indices, which
-    must be strictly increasing; a tensor is patched at most once per version.
-    Patches with values of one dtype are stored as one concatenated index and
-    value tensor. A version is written once: publishing it again raises.
+    By default (`mode="replace"`, `compression="none"`, no digests), writes a
+    `sparse_disk/1` safetensors file where patch values overwrite checkpoint
+    values at strictly increasing flat indices.
+
+    With `mode="xor"`, patch values store `old_bits ^ new_bits` and are applied
+    by bitwise XOR on the worker; combined with `compression="auto"` / `"zstd"`
+    / `"zlib"`, low-bit-flip RL deltas compress substantially smaller. Optional
+    `base_sha256` and `target_sha256` maps enable fail-closed verification on
+    workers initialized with `verify_sha256=True`.
     """
+    if mode not in ("replace", "xor"):
+        raise ValueError(f"Unsupported mode {mode!r}; expected 'replace' or 'xor'")
     groups: dict[torch.dtype, list[SparseWeightPatch]] = {}
     names: set[str] = set()
     for patch in patches:
@@ -119,7 +312,19 @@ def save_sparse_patches(
             }
             for p in group
         ]
-    data = save(tensors, {"format": _FORMAT, "patches": json.dumps(entries)})
+    use_v2 = mode != "replace" or bool(base_sha256) or bool(target_sha256)
+    metadata: dict[str, str] = {
+        "format": _FORMAT_V2 if use_v2 else _FORMAT,
+        "patches": json.dumps(entries),
+    }
+    if use_v2:
+        metadata["mode"] = mode
+    if base_sha256:
+        metadata["base_sha256"] = json.dumps(dict(base_sha256))
+    if target_sha256:
+        metadata["target_sha256"] = json.dumps(dict(target_sha256))
+    data = save(tensors, metadata)
+    data = _compress_payload(data, compression=compression, level=compress_level)
     # Created exclusively and written in place, as `save_file` may rename a
     # temporary file, which object-store mounts cannot do; opened outside the
     # try, so a published version is never removed. A version is applied only
@@ -145,6 +350,9 @@ class SparseDiskWeightTransferInitInfo(WeightTransferInitInfo):
     inference host."""
     base_version: int = 0
     """Version of the checkpoint the inference servers started from."""
+    verify_sha256: bool = False
+    """Verify per-tensor `base_sha256` and `target_sha256` digests (when present
+    in patch metadata) fail-closed before and after applying each file."""
 
 
 @dataclass
@@ -152,6 +360,11 @@ class SparseDiskWeightTransferUpdateInfo(WeightTransferUpdateInfo):
     """Update info for the sparse disk backend."""
 
     version: int
+    stage_only: bool = False
+    """If True, read, decompress, validate, and apply patch files up to
+    `version` into the worker's host copy without copying into the live model
+    (safe while the engine continues serving). A subsequent call with
+    `stage_only=False` commits the already-staged host copy during the pause."""
 
 
 class SparseDiskWeightTransferEngine(
@@ -242,6 +455,11 @@ class SparseDiskWeightTransferEngine(
                 f"{update_info.version}; versions only move forward"
             )
         if self._copy is None:
+            if update_info.stage_only:
+                raise RuntimeError(
+                    "Sparse disk host copy is not built yet; run an initial "
+                    "send_weights() at base_version before calling stage_weights()."
+                )
             self._copy = _HostCopy(self, init_info.base_version)
         copy = self._copy
         with set_default_torch_num_threads():
@@ -249,21 +467,36 @@ class SparseDiskWeightTransferEngine(
                 path = patch_file(init_info.patch_dir, copy.version + 1)
                 started = time.perf_counter()
                 try:
-                    with safe_open(path, framework="pt") as f:
-                        writes = copy.map(f)
-                except (ValueError, SafetensorError) as e:
+                    with _open_patch_file(path) as f:
+                        mode, writes, target_sha256 = copy.map(
+                            f, verify_sha256=init_info.verify_sha256
+                        )
+                except (ValueError, SafetensorError, zlib.error) as e:
                     raise ValueError(f"{path}: {e}") from e
                 try:
                     for dtype, positions, values in writes:  # bit for bit
-                        copy.buffers[dtype].view(values.dtype)[positions] = values
+                        buf_view = copy.buffers[dtype].view(values.dtype)
+                        if mode == "xor":
+                            buf_view[positions] ^= values
+                        else:
+                            buf_view[positions] = values
+                    if init_info.verify_sha256 and target_sha256:
+                        copy.verify_digests(target_sha256, stage="target")
                 except BaseException:
                     self.shutdown()  # partly written: rebuilt at the next update
                     raise
                 del writes  # before the next file is mapped
                 copy.version += 1
-                logger.info("Applied %s in %.2f s", path, time.perf_counter() - started)
+                logger.info(
+                    "Applied %s (mode=%s) in %.2f s",
+                    path,
+                    mode,
+                    time.perf_counter() - started,
+                )
         if self.device.type != "cpu":
             torch.accelerator.empty_cache()  # the mapping's temporaries
+        if update_info.stage_only:
+            return
         copy.load(self.model)
         self._loaded = copy.version
 
@@ -365,13 +598,55 @@ class _HostCopy:
             torch.tensor(bases, dtype=torch.long, device=self.device).T,
         )
 
-    def map(self, f: Any) -> list[tuple[torch.dtype, torch.Tensor, torch.Tensor]]:
+    def verify_digests(
+        self, expected: Mapping[str, str], *, stage: str
+    ) -> None:
+        """Fail-closed SHA-256 check on every tensor this worker holds whole."""
+        for name, expected_sha in expected.items():
+            if name not in self.catalog:
+                continue
+            parts = self._views(name)
+            if len(parts) != 1:
+                continue
+            box, flat = parts[0]
+            shape, _ = self.catalog[name]
+            if _numel(box) != math.prod(shape):
+                continue
+            actual_sha = _tensor_sha256(flat)
+            if actual_sha != expected_sha:
+                raise ValueError(
+                    f"Fail-closed {stage} SHA256 mismatch on {name!r}: "
+                    f"got={actual_sha[:16]} expected={expected_sha[:16]}"
+                )
+
+    def map(
+        self, f: Any, *, verify_sha256: bool = False
+    ) -> tuple[
+        str,
+        list[tuple[torch.dtype, torch.Tensor, torch.Tensor]],
+        dict[str, str],
+    ]:
         """Check every patch of the open file `f` against the checkpoint and
-        find where its values land in this copy, without touching it: (buffer
-        dtype, positions in it, values as same-size integers)."""
+        find where its values land in this copy, without touching it:
+        `(mode, [(buffer dtype, positions, values as same-size integers)],
+        target_sha256)`."""
         metadata = f.metadata() or {}
-        if metadata.get("format") != _FORMAT:
-            raise ValueError(f"not a {_FORMAT} patch file")
+        fmt = metadata.get("format")
+        if fmt not in (_FORMAT, _FORMAT_V2):
+            raise ValueError(f"not a {_FORMAT} or {_FORMAT_V2} patch file")
+        mode = metadata.get("mode", "replace")
+        if mode not in ("replace", "xor"):
+            raise ValueError(f"unsupported patch mode {mode!r}")
+        base_sha256: dict[str, str] = (
+            json.loads(metadata["base_sha256"]) if "base_sha256" in metadata else {}
+        )
+        target_sha256: dict[str, str] = (
+            json.loads(metadata["target_sha256"])
+            if "target_sha256" in metadata
+            else {}
+        )
+        if verify_sha256 and base_sha256:
+            self.verify_digests(base_sha256, stage="base")
         entries = json.loads(metadata["patches"])
         if len({e["name"] for e in entries}) != len(entries):
             raise ValueError("a tensor is patched twice")
@@ -400,7 +675,7 @@ class _HostCopy:
             values = values.view(_INT_VIEWS[values.element_size()])
             for positions, src in self._map_bulk(names, counts, indices, values):
                 writes.append((self.catalog[names[0]][1], positions, src))
-        return writes
+        return mode, writes, target_sha256
 
     def _map_bulk(
         self,
@@ -500,6 +775,15 @@ class SparseDiskTrainerInitInfo(TrainerInitInfo):
     base_version: int = 0
     """Version of the checkpoint the inference servers started from; the first
     `publish` writes the next one."""
+    mode: Literal["replace", "xor"] = "replace"
+    """Patch encoding: `'replace'` overwrites values directly (`sparse_disk/1`),
+    `'xor'` writes bitwise-XOR deltas (`sparse_disk/2`) for higher compression."""
+    compression: Literal["none", "auto", "zstd", "zlib"] = "none"
+    """Payload compression for published patch files."""
+    compress_level: int = 3
+    """Compression level passed to Zstd/zlib when `compression != 'none'`."""
+    verify_sha256: bool = False
+    """Propagated to workers: verify base/target SHA-256 fail-closed."""
 
 
 class SparseDiskTrainerWeightTransferEngine(
@@ -507,10 +791,10 @@ class SparseDiskTrainerWeightTransferEngine(
 ):
     """Trainer-side sparse disk weight transfer engine.
 
-    `publish(patches)` writes the next version while the engine serves;
-    `send_weights()`, called in the pause, updates the inference side to it.
-    Patches are in checkpoint coordinates, as for sparse NCCL, and only the
-    sender's are published.
+    `publish(patches)` or `publish_diff(base_state, new_state)` writes the next
+    version while the engine serves; optional `stage_weights()` pre-applies it
+    to the workers' host copies while serving continues; `send_weights()`,
+    called in the pause, loads it into the inference models.
     """
 
     init_info_cls = SparseDiskTrainerInitInfo
@@ -521,6 +805,10 @@ class SparseDiskTrainerWeightTransferEngine(
         client: VLLMWeightSyncClient,
         patch_dir: str,
         version: int,
+        mode: Literal["replace", "xor"] = "replace",
+        compression: Literal["none", "auto", "zstd", "zlib"] = "none",
+        compress_level: int = 3,
+        verify_sha256: bool = False,
         source: WeightSource | None = None,
         is_sender: bool = True,
     ) -> None:
@@ -531,6 +819,10 @@ class SparseDiskTrainerWeightTransferEngine(
             )
         super().__init__(client=client, source=source, is_sender=is_sender)
         self.patch_dir = patch_dir
+        self.mode: Literal["replace", "xor"] = mode
+        self.compression: Literal["none", "auto", "zstd", "zlib"] = compression
+        self.compress_level = compress_level
+        self.verify_sha256 = verify_sha256
         # The last version published.
         self.version = version
 
@@ -546,20 +838,83 @@ class SparseDiskTrainerWeightTransferEngine(
             client=client,
             patch_dir=init_info.patch_dir,
             version=init_info.base_version,
+            mode=init_info.mode,
+            compression=init_info.compression,
+            compress_level=init_info.compress_level,
+            verify_sha256=init_info.verify_sha256,
             source=source,
             is_sender=init_info.is_sender,
         )
         if engine.is_sender:
-            client.init_weight_transfer_engine(
-                {"patch_dir": engine.patch_dir, "base_version": engine.version}
-            )
+            payload: dict[str, Any] = {
+                "patch_dir": engine.patch_dir,
+                "base_version": engine.version,
+            }
+            if engine.verify_sha256:
+                payload["verify_sha256"] = True
+            client.init_weight_transfer_engine(payload)
         return engine
 
-    def publish(self, patches: Iterable[SparseWeightPatch]) -> None:
+    def publish(
+        self,
+        patches: Iterable[SparseWeightPatch],
+        *,
+        base_sha256: Mapping[str, str] | None = None,
+        target_sha256: Mapping[str, str] | None = None,
+    ) -> None:
         """Write the next version's patches."""
         if self.is_sender:
-            save_sparse_patches(patches, self.patch_dir, self.version + 1)
+            save_sparse_patches(
+                patches,
+                self.patch_dir,
+                self.version + 1,
+                mode=self.mode,
+                compression=self.compression,
+                compress_level=self.compress_level,
+                base_sha256=base_sha256,
+                target_sha256=target_sha256,
+            )
             self.version += 1
+
+    def publish_diff(
+        self,
+        base_state: Mapping[str, torch.Tensor],
+        new_state: Mapping[str, torch.Tensor],
+        *,
+        block_bytes: int = 32,
+        frozen_prefixes: tuple[str, ...] = (),
+    ) -> Path | None:
+        """Diff `new_state` against `base_state` in raw bit space and publish
+        the next version with optional XOR encoding, compression, and SHA-256
+        digests."""
+        if not self.is_sender:
+            return None
+        patches, base_digests, target_digests = diff_sparse_patches(
+            base_state,
+            new_state,
+            mode=self.mode,
+            block_bytes=block_bytes,
+            frozen_prefixes=frozen_prefixes,
+        )
+        path = save_sparse_patches(
+            patches,
+            self.patch_dir,
+            self.version + 1,
+            mode=self.mode,
+            compression=self.compression,
+            compress_level=self.compress_level,
+            base_sha256=base_digests if self.verify_sha256 else None,
+            target_sha256=target_digests if self.verify_sha256 else None,
+        )
+        self.version += 1
+        return path
+
+    def stage_weights(self) -> None:
+        """Stage the last published version into each worker's host copy while
+        the engine continues serving (Stage 1 of two-stage decoupled updates)."""
+        if not self.is_sender:
+            return
+        self.client.update_weights({"version": self.version, "stage_only": True})
 
     def send_weights(self) -> None:
         """Update the inference side to the last published version."""

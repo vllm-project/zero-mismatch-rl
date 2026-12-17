@@ -62,7 +62,9 @@ def deep_gemm_fp8_o_proj(
     kernel, one `wo_a` group per slot with the live groups first, so only
     the padding groups are sliced off.
     """
+    from vllm import envs
     use_fp8 = wo_a.weight.dtype == torch.float8_e4m3fn
+    xarch_mxfp8 = envs.VLLM_BI_CROSS_ARCH and use_fp8
     if isinstance(o, QuantizedActivation):
         assert use_fp8
         o_proj_input, o_scale = o.data[:, :n_groups], o.scale[:, :n_groups]
@@ -77,14 +79,46 @@ def deep_gemm_fp8_o_proj(
             rope_dim=rope_dim,
             quant_group_size=einsum_recipe[2],
             tma_aligned_scales=tma_aligned_scales,
-            quantize=use_fp8,
+            quantize=use_fp8 and not xarch_mxfp8,
         )
-    z = torch.empty(
-        (o_proj_input.shape[0], n_groups, o_lora_rank),
-        device=o_proj_input.device,
-        dtype=torch.bfloat16,
-    )
-    if use_fp8:
+    if xarch_mxfp8:
+        weight_scale = (
+            wo_a.weight_scale
+            if hasattr(wo_a, "weight_scale")
+            else wo_a.weight_scale_inv
+        )
+        m_tok, _, k_dim = o_proj_input.shape
+        if m_tok == 0:
+            z = torch.empty(
+                (0, n_groups, o_lora_rank),
+                device=o_proj_input.device,
+                dtype=torch.bfloat16,
+            )
+        else:
+            from vllm.model_executor.kernels.batch_invariant import (
+                block32_scaled_mm as bi_block32_scaled_mm,
+            )
+            from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+                mxfp8_e4m3_quantize,
+            )
+
+            a_codes, a_scales = mxfp8_e4m3_quantize(
+                o_proj_input.reshape(-1, k_dim).contiguous(),
+                is_sf_swizzled_layout=False,
+            )
+            a_codes = a_codes.view(m_tok, n_groups, k_dim)
+            a_scales = a_scales.view(m_tok, n_groups, k_dim // 32)
+            w_3d = wo_a.weight.view(n_groups, o_lora_rank, k_dim)
+            ws_3d = weight_scale.view(n_groups, o_lora_rank, k_dim // 32)
+            z = bi_block32_scaled_mm(
+                a_codes, a_scales, w_3d, ws_3d, torch.bfloat16, grouped=True
+            )
+    elif use_fp8:
+        z = torch.empty(
+            (o_proj_input.shape[0], n_groups, o_lora_rank),
+            device=o_proj_input.device,
+            dtype=torch.bfloat16,
+        )
         weight_scale = (
             wo_a.weight_scale
             if hasattr(wo_a, "weight_scale")
@@ -98,6 +132,11 @@ def deep_gemm_fp8_o_proj(
             recipe=einsum_recipe,
         )
     else:
+        z = torch.empty(
+            (o_proj_input.shape[0], n_groups, o_lora_rank),
+            device=o_proj_input.device,
+            dtype=torch.bfloat16,
+        )
         grouped_weight = wo_a.weight.view(n_groups, o_lora_rank, -1)
         torch.bmm(
             o_proj_input.transpose(0, 1),

@@ -92,6 +92,17 @@ def compute_token_logprobs(
     token_ids = token_ids.to(torch.int64)
     num_logprobs = token_ids.shape[1]
     logprobs = logits.new_empty((batch_size, num_logprobs), dtype=torch.float32)
+    from vllm import envs
+    if (
+        envs.VLLM_BI_CROSS_ARCH
+        and logits.is_cuda
+        and logits.dtype in (torch.float32, torch.bfloat16)
+    ):
+        from vllm.model_executor.kernels.batch_invariant import (
+            topk_log_softmax_xarch,
+        )
+
+        return topk_log_softmax_xarch(logits, token_ids, logprobs)
     # Cap the kernel's per-iteration width so very large num_logprobs requests
     # stream the gather in bounded-size chunks, avoiding excessive mem use.
     topk_block_size = min(triton.next_power_of_2(num_logprobs), _MAX_TOPK_BLOCK)

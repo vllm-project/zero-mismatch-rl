@@ -96,6 +96,10 @@ class DeepseekV41SparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
 
 
 class DeepseekV4SparseMLABackend(AttentionBackend):
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
     """DeepSeek-V4.1 sparse-MLA backend base.
 
     Subclasses `AttentionBackend` directly (not the V3.2
@@ -270,6 +274,10 @@ class DeepseekV4FlashMLAMetadataBuilder(DeepseekV4SparseMLAMetadataBuilder):
 
 class DeepseekV4FlashMLABackend(DeepseekV4SparseMLABackend):
     @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
+    @classmethod
     def supports_pcp(cls) -> bool:
         return True
 
@@ -283,6 +291,10 @@ class DeepseekV4FlashMLABackend(DeepseekV4SparseMLABackend):
 
 
 class FlashMLAMegaAttnBackend(DeepseekV4FlashMLABackend):
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
     """FlashMLA's mega-attention kernel: Q RoPE + sparse attention + inverse
     RoPE + FP8 cast of the output, in one launch.
 

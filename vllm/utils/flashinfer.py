@@ -1289,6 +1289,18 @@ if has_flashinfer():
     ) -> torch.Tensor:
         from flashinfer import mm_mxfp8 as mm_mxfp8_
 
+        if envs.VLLM_BATCH_INVARIANT:
+            return mm_mxfp8_(
+                A,
+                B,
+                A_scale,
+                B_scale,
+                out=None,
+                out_dtype=out_dtype,
+                backend="auto",
+                use_8x4_sf_layout=use_8x4_sf_layout,
+                batch_invariant=True,
+            )
         return mm_mxfp8_(
             A,
             B,

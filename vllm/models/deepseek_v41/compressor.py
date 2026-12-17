@@ -34,6 +34,10 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, KVCach
 
 
 class CompressorBackend(AttentionBackend):
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
     def __init__(self):
         super().__init__()
 

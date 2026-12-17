@@ -201,6 +201,8 @@ def _indexer_k_cache_head_dim(index_head_dim: int, use_fp4_kv: bool) -> int:
 # pad byte (584 B, 576 B pages). The Ampere kernels decode the V4.1 records
 # too (nvidia/specialized_decode/ampere).
 def _use_v41_mxfp8_kv_record() -> bool:
+    if envs.VLLM_BI_CROSS_ARCH:
+        return False
     if current_platform.is_device_capability_family(100):
         return True
     if not current_platform.is_cuda():
@@ -1180,23 +1182,69 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             cache_kv = get_pcp_group().all_gather(kv.contiguous(), dim=0)
             assert swa_metadata.cache_slot_mapping is not None
             assert swa_metadata.cache_positions is not None
-            torch.ops._C.fused_deepseek_v4_kv_rope_insert(
-                cache_kv,
-                swa_kv_cache,
-                swa_metadata.cache_slot_mapping,
-                swa_metadata.cache_positions,
-                cos_sin_cache,
-                swa_metadata.block_size,
-                self._flashinfer_fp8_kv_scale
-                if cache_dtype == torch.float8_e4m3fn
-                else None,
-                self.kv_mxfp8,
-            )
+            if (
+                envs.VLLM_BI_CROSS_ARCH
+                and cache_dtype == torch.uint8
+                and not self.kv_mxfp8
+            ):
+                from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
+                    rope_quant_insert,
+                )
+
+                swa_kv_3d = (
+                    swa_kv_cache.squeeze(2)
+                    if (swa_kv_cache.dim() == 4 and swa_kv_cache.size(2) == 1)
+                    else swa_kv_cache
+                )
+                rope_quant_insert(
+                    cache_kv.contiguous(),
+                    swa_metadata.cache_positions,
+                    cos_sin_cache,
+                    swa_kv_3d,
+                    swa_metadata.cache_slot_mapping,
+                    compress_ratio=1,
+                )
+            else:
+                torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+                    cache_kv,
+                    swa_kv_cache,
+                    swa_metadata.cache_slot_mapping,
+                    swa_metadata.cache_positions,
+                    cos_sin_cache,
+                    swa_metadata.block_size,
+                    self._flashinfer_fp8_kv_scale
+                    if cache_dtype == torch.float8_e4m3fn
+                    else None,
+                    self.kv_mxfp8,
+                )
             # The fused op now only prepares the rank-local queries.
             slot_mapping = slot_mapping[:0]
 
         # kv is unchanged; attention reads kv solely via swa_kv_cache.
         if cache_dtype == torch.uint8:
+            if (
+                envs.VLLM_BI_CROSS_ARCH
+                and not self.kv_mxfp8
+                and slot_mapping.numel() > 0
+            ):
+                from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
+                    rope_quant_insert,
+                )
+
+                swa_kv_3d = (
+                    swa_kv_cache.squeeze(2)
+                    if (swa_kv_cache.dim() == 4 and swa_kv_cache.size(2) == 1)
+                    else swa_kv_cache
+                )
+                rope_quant_insert(
+                    kv.contiguous(),
+                    positions,
+                    cos_sin_cache,
+                    swa_kv_3d,
+                    slot_mapping,
+                    compress_ratio=1,
+                )
+                slot_mapping = slot_mapping[:0]
             # fp8_ds_mla UE8M0 paged path. Horizontally fused:
             #   Q side: GPT-J RoPE, zero-filling the padding head slots; the
             #           kernel allocates and returns the padded q tensor. An

@@ -688,6 +688,9 @@ def mqa_logits_use_mx_scales() -> bool:
     in BF16 and emit BF16 logits. FP8 indexer K caches then store each
     token's power-of-two scale as four equal UE8M0 bytes instead of an fp32.
     """
+    from vllm import envs
+    if envs.VLLM_BI_CROSS_ARCH:
+        return False
     return current_platform.is_cuda() and current_platform.is_device_capability_family(
         100
     )
@@ -763,6 +766,16 @@ def fp8_fp4_mqa_logits(
         zero, and the tail is not cleaned.
 
     """
+    from vllm import envs
+    if envs.VLLM_BI_CROSS_ARCH:
+        from vllm.model_executor.kernels.batch_invariant import fp8_mqa_logits_xarch
+        q_val, q_sc = q
+        assert q_sc is None, "VLLM_BI_CROSS_ARCH expects FP8 Q with q_scale=None"
+        k_val, k_sc = kv
+        out = fp8_mqa_logits_xarch(
+            q_val, k_val, k_sc, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k
+        )
+        return out if out.dtype == logits_dtype else out.to(logits_dtype)
     _lazy_init()
     if _fp8_fp4_mqa_logits_impl is None:
         return _missing()
@@ -874,6 +887,17 @@ def fp8_fp4_paged_mqa_logits(
         row's context length are not cleaned.
 
     """
+    from vllm import envs
+    if envs.VLLM_BI_CROSS_ARCH:
+        from vllm.model_executor.kernels.batch_invariant import fp8_paged_mqa_logits_xarch
+        q_val, q_sc = q
+        assert q_sc is None, "VLLM_BI_CROSS_ARCH expects FP8 Q with q_scale=None"
+        next_n = q_val.shape[1]
+        q_3d = q_val.reshape(-1, q_val.shape[2], q_val.shape[3])
+        out = fp8_paged_mqa_logits_xarch(
+            q_3d, kv_cache, weights, context_lens, block_tables, indices, next_n, max_model_len
+        )
+        return out if out.dtype == logits_dtype else out.to(logits_dtype)
     _lazy_init()
     if _fp8_fp4_paged_mqa_logits_impl is None:
         return _missing()

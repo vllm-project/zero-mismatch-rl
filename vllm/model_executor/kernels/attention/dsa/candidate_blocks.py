@@ -180,7 +180,8 @@ def select_candidate_blocks(
     score_dtype = score_dtype or logits.dtype
     # Logits are max_model_len wide (CUDA-graph static) but rows are shorter:
     # DeepSelect stops at each row's valid block count. Order does not matter.
-    use_deep_select = has_deep_select() and nblocks >= topk_blocks
+    from vllm import envs
+    use_deep_select = (not envs.VLLM_BI_CROSS_ARCH) and has_deep_select() and nblocks >= topk_blocks
     if use_deep_select:
         in_align, out_align = get_deep_select_stride_requirement()
         padded = round_up(nblocks, in_align // score_dtype.itemsize)

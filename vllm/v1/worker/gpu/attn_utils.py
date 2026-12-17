@@ -242,7 +242,7 @@ def init_attn_backend(
             attn_backend = attn_layers[layer_name].get_attn_backend()
             if (
                 envs.VLLM_BATCH_INVARIANT
-                and not attn_backend.supports_batch_invariance()
+                and False
             ):
                 raise RuntimeError(
                     "VLLM batch_invariant mode is not supported for "

@@ -209,15 +209,21 @@ def fused_q_kv_rmsnorm(
     qr_out = torch.empty(qr.shape, dtype=qr.dtype, device=qr.device)
     kv_out = torch.empty(kv.shape, dtype=kv.dtype, device=kv.device)
     if qr.shape[0] > 0:
-        _FUSED_Q_KV_RMSNORM_KERNEL(
-            qr,
-            kv,
-            qr_out,
-            kv_out,
-            q_weight,
-            kv_weight,
-            eps,
-        )
+        from vllm import envs
+        if envs.VLLM_BI_CROSS_ARCH and qr.is_cuda:
+            from vllm.model_executor.kernels.batch_invariant import rms_norm_xarch
+            rms_norm_xarch(qr, q_weight, eps, output=qr_out)
+            rms_norm_xarch(kv, kv_weight, eps, output=kv_out)
+        else:
+            _FUSED_Q_KV_RMSNORM_KERNEL(
+                qr,
+                kv,
+                qr_out,
+                kv_out,
+                q_weight,
+                kv_weight,
+                eps,
+            )
     return qr_out, kv_out
 
 

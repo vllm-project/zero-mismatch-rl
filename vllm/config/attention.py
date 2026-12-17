@@ -281,6 +281,9 @@ class AttentionConfig:
     ) -> Literal["float32", "bfloat16"]:
         """Resolve `indexer_logits_dtype`, substituting `default` for "auto"."""
         if self.indexer_logits_dtype == "auto":
+            from vllm import envs
+            if envs.VLLM_BATCH_INVARIANT or envs.VLLM_BI_CROSS_ARCH:
+                return "float32"
             return default
         return self.indexer_logits_dtype
 

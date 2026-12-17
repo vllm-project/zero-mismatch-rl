@@ -154,9 +154,46 @@ def fused_save_compress_norm(
         CACHE_BLOCK=cache_block,
         INSERT_CACHE=kv_cache is not None,
         SANITIZE_CACHE_NANS=_ON_GFX950,
+        XARCH_MODE=bool(__import__("vllm.envs", fromlist=["VLLM_BI_CROSS_ARCH"]).VLLM_BI_CROSS_ARCH),
         num_warps=4,
         **({"launch_pdl": False} if current_platform.is_cuda() else {}),
     )
+
+
+@triton.jit
+def _xarch_exp2_poly_rn(x):
+    # Contract: NaN -> NaN, x <= -150 -> +0.0, x >= 128 -> +Inf,
+    # (-150, 128) exact split power-of-2 scaling (no premature FTZ at -126.0
+    # and no overflow in [127.5, 128.0)).
+    is_nan = x != x
+    is_under = x <= -150.0
+    is_over = x >= 128.0
+    xc = tl.where(is_nan | is_under | is_over, 0.0, x)
+    xf = tl.math.floor(xc)
+    n = xf.to(tl.int32)
+    f = xc - xf
+    p = 0.0018775767
+    p = tl.math.fma(p, f, 0.0089893397)
+    p = tl.math.fma(p, f, 0.0558263180)
+    p = tl.math.fma(p, f, 0.2401536170)
+    p = tl.math.fma(p, f, 0.6931530730)
+    p = tl.math.fma(p, f, 1.0)
+    is_sub = n < -126
+    n_safe = tl.where(is_sub, n + 64, n)
+    scale = ((n_safe + 127) << 23).to(tl.float32, bitcast=True)
+    y = p * scale
+    y = tl.where(is_sub, y * 5.421010862427522e-20, y)
+    y = tl.where(is_under, 0.0, y)
+    y = tl.where(is_over, float("inf"), y)
+    return tl.where(is_nan, float("nan"), y)
+
+
+@triton.jit
+def _xarch_pool2(kv_prev, score_prev, kv_current, score_current):
+    peak = tl.maximum(score_prev, score_current)
+    w_prev = _xarch_exp2_poly_rn((score_prev - peak) * 1.4426950408889634)
+    w_curr = _xarch_exp2_poly_rn((score_current - peak) * 1.4426950408889634)
+    return tl.math.div_rn(kv_prev * w_prev + kv_current * w_curr, w_prev + w_curr)
 
 
 @triton.jit(do_not_specialize=["num_cache_tokens", "num_tokens", "num_reqs"])
@@ -191,6 +228,7 @@ def _fused_save_compress_norm_kernel(
     CACHE_BLOCK: tl.constexpr,
     INSERT_CACHE: tl.constexpr,
     SANITIZE_CACHE_NANS: tl.constexpr,
+    XARCH_MODE: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     d = tl.arange(0, 512)
@@ -221,7 +259,14 @@ def _fused_save_compress_norm_kernel(
                         prev,
                     )
                 current = raw + start.to(tl.int64) * RAW_STRIDE
-                if JOIN_ROW_PTRS:
+                if XARCH_MODE:
+                    kv_prev = tl.load(prev + d)
+                    score_prev = tl.load(prev + 512 + d)
+                    kv_current = tl.load(current + d)
+                    score_current = tl.load(current + 512 + d)
+                    tl.debug_barrier()
+                    pooled = _xarch_pool2(kv_prev, score_prev, kv_current, score_current)
+                elif JOIN_ROW_PTRS:
                     # Joining pointers hides row alignment from Triton; restate it.
                     rows = tl.multiple_of(tl.join(prev, current)[:, None], (16, 16))
                     kv = tl.load(rows + d[None, :])
@@ -244,7 +289,7 @@ def _fused_save_compress_norm_kernel(
                     pooled = (kv_prev * weight_prev + kv_current * weight_current) / (
                         weight_prev + weight_current
                     )
-                row = _store_latent(pooled, start, norm_weight, latent, EPS)
+                row = _store_latent(pooled, start, norm_weight, latent, EPS, XARCH_MODE)
                 if INSERT_CACHE:
                     _insert_latent(
                         row,
@@ -259,6 +304,7 @@ def _fused_save_compress_norm_kernel(
                         CACHE_BLOCK,
                         COMPRESS_RATIO,
                         SANITIZE_CACHE_NANS,
+                        XARCH_MODE,
                     )
             if not HAS_PREV_ROWS:
                 num_rows = tl.minimum(end - start, STATE_BLOCK)
@@ -289,11 +335,21 @@ def _fused_save_compress_norm_kernel(
     else:
         if t == tl.load(query_start_loc + tl.load(req_ids + t)):
             return
-        rows = raw + (t.to(tl.int64) - 1 + tl.arange(0, 2)[:, None]) * RAW_STRIDE
-        kv = tl.load(rows + d[None, :])
-        score = tl.load(rows + 512 + d[None, :])
-        pooled = tl.sum(kv * tl.softmax(score, 0), 0)
-    row = _store_latent(pooled, t, norm_weight, latent, EPS)
+        if XARCH_MODE:
+            prev_p = raw + (t.to(tl.int64) - 1) * RAW_STRIDE
+            curr_p = raw + t.to(tl.int64) * RAW_STRIDE
+            pooled = _xarch_pool2(
+                tl.load(prev_p + d),
+                tl.load(prev_p + 512 + d),
+                tl.load(curr_p + d),
+                tl.load(curr_p + 512 + d),
+            )
+        else:
+            rows = raw + (t.to(tl.int64) - 1 + tl.arange(0, 2)[:, None]) * RAW_STRIDE
+            kv = tl.load(rows + d[None, :])
+            score = tl.load(rows + 512 + d[None, :])
+            pooled = tl.sum(kv * tl.softmax(score, 0), 0)
+    row = _store_latent(pooled, t, norm_weight, latent, EPS, XARCH_MODE)
     if INSERT_CACHE:
         _insert_latent(
             row,
@@ -308,6 +364,7 @@ def _fused_save_compress_norm_kernel(
             CACHE_BLOCK,
             COMPRESS_RATIO,
             SANITIZE_CACHE_NANS,
+            XARCH_MODE,
         )
 
 
@@ -356,11 +413,29 @@ def _save_ring_rows_kernel(
 
 
 @triton.jit
-def _store_latent(pooled, t, norm_weight, latent, EPS: tl.constexpr):
+def _store_latent(
+    pooled, t, norm_weight, latent, EPS: tl.constexpr, XARCH_MODE: tl.constexpr = False
+):
     d = tl.arange(0, 512)
     weight = tl.load(norm_weight + d).to(tl.float32)
-    variance = tl.sum(pooled * pooled, 0) / 512
-    normed = pooled * tl.rsqrt(variance + EPS) * weight
+    if XARCH_MODE:
+        # Layout-independent 9-level pairwise binary reduction tree (SM90 == SM100)
+        sq = pooled * pooled
+        a, b = tl.split(tl.reshape(sq, (256, 2))); sq = a + b
+        a, b = tl.split(tl.reshape(sq, (128, 2))); sq = a + b
+        a, b = tl.split(tl.reshape(sq, (64, 2))); sq = a + b
+        a, b = tl.split(tl.reshape(sq, (32, 2))); sq = a + b
+        a, b = tl.split(tl.reshape(sq, (16, 2))); sq = a + b
+        a, b = tl.split(tl.reshape(sq, (8, 2))); sq = a + b
+        a, b = tl.split(tl.reshape(sq, (4, 2))); sq = a + b
+        a, b = tl.split(tl.reshape(sq, (2, 2))); sq = a + b
+        a, b = tl.split(sq)
+        variance = (a + b) * (1.0 / 512.0)
+        rstd = tl.math.div_rn(1.0, tl.math.sqrt_rn(variance + EPS))
+    else:
+        variance = tl.sum(pooled * pooled, 0) / 512
+        rstd = tl.rsqrt(variance + EPS)
+    normed = pooled * rstd * weight
     row = normed.to(tl.bfloat16)
     tl.store(latent + t.to(tl.int64) * 512 + d, row)
     return row
@@ -380,6 +455,7 @@ def _insert_latent(
     CACHE_BLOCK: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     SANITIZE_CACHE_NANS: tl.constexpr,
+    XARCH_MODE: tl.constexpr = False,
 ):
     slot = tl.load(cache_slots + t, t < num_cache_tokens, other=-1)
     if (slot >= 0) & ((position + 1) % COMPRESS_RATIO == 0):
@@ -394,6 +470,7 @@ def _insert_latent(
             CACHE_BLOCK,
             COMPRESS_RATIO,
             SANITIZE_CACHE_NANS,
+            XARCH_MODE,
         )
 
 
@@ -520,6 +597,11 @@ def rope_quant_insert(
         assert kernel is not None, (
             f"unsupported paged KV record width {kv_cache.shape[-1]}"
         )
+        extra_kw = (
+            {"XARCH_MODE": bool(__import__("vllm.envs", fromlist=["VLLM_BI_CROSS_ARCH"]).VLLM_BI_CROSS_ARCH)}
+            if kv_cache.shape[-1] == 584
+            else {}
+        )
         kernel[(num_tokens,)](
             latent,
             positions,
@@ -532,6 +614,7 @@ def rope_quant_insert(
             COMPRESS_RATIO=compress_ratio,
             SANITIZE_CACHE_NANS=_ON_GFX950,
             num_warps=4,
+            **extra_kw,
             **launch_kwargs,
         )
         return
@@ -572,6 +655,7 @@ def _rope_quant_insert_kernel(
     CACHE_BLOCK: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     SANITIZE_CACHE_NANS: tl.constexpr,
+    XARCH_MODE: tl.constexpr = False,
 ):
     t = tl.program_id(0)
     slot = tl.load(cache_slots + t)
@@ -593,6 +677,7 @@ def _rope_quant_insert_kernel(
         CACHE_BLOCK,
         COMPRESS_RATIO,
         SANITIZE_CACHE_NANS,
+        XARCH_MODE,
     )
 
 
@@ -608,6 +693,7 @@ def _store_v4_record(
     CACHE_BLOCK: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     SANITIZE_CACHE_NANS: tl.constexpr,
+    XARCH_MODE: tl.constexpr = False,
 ):
     d = tl.arange(0, 512)
     page = cache + (slot // CACHE_BLOCK).to(tl.int64) * CACHE_STRIDE
@@ -616,8 +702,16 @@ def _store_v4_record(
 
     quant = tl.reshape(normed, (8, 64))
     amax = tl.maximum(tl.max(tl.abs(quant), 1), 1e-4)
-    exponent = tl.ceil(tl.log2(amax * (1.0 / 448.0)))
-    scaled = quant * tl.reshape(tl.exp2(-exponent), (8, 1))
+    if XARCH_MODE:
+        q_ratio = tl.math.div_rn(amax, 448.0)
+        u_bits = q_ratio.to(tl.int32, bitcast=True)
+        exp_i = tl.minimum(tl.maximum(((u_bits + 0x007FFFFF) >> 23) - 127, -126), 126)
+        exponent = exp_i.to(tl.float32)
+        inv_sc = ((127 - exp_i) << 23).to(tl.float32, bitcast=True)
+        scaled = quant * tl.reshape(inv_sc, (8, 1))
+    else:
+        exponent = tl.ceil(tl.log2(amax * (1.0 / 448.0)))
+        scaled = quant * tl.reshape(tl.exp2(-exponent), (8, 1))
     fp8 = tl.clamp(scaled, -448.0, 448.0).to(tl.float8e4nv)
     packed = tl.reshape(fp8.to(tl.uint8, bitcast=True), (512,))
     tl.store(values + d, packed, d < 448)

@@ -1641,6 +1641,28 @@ def get_engram_dp_size() -> int:
     return _ENGRAM_DP.world_size if _ENGRAM_DP is not None else 1
 
 
+_ENGRAM_SHM: GroupCoordinator | None = None
+
+
+def get_engram_shm_group() -> GroupCoordinator | None:
+    """Return the node-local group sharing read-only CPU-offloaded Engram tables.
+
+    Only populated when prefill context parallelism (PCP > 1) expands the
+    read-only sharing domain beyond ``_ENGRAM_DP`` (combining co-located DP and
+    PCP ranks that own the exact same ``(external_dp, pp, tp)`` weight shard).
+    Keeping this separate from ``_ENGRAM_DP`` guarantees DP hash-head sharding,
+    ``gather_engram_hashes``, ``engram_gathered_num_tokens``, and GPU peer
+    exchange retain pure DP-slice semantics.
+    """
+    return _ENGRAM_SHM
+
+
+def get_engram_shm_size() -> int:
+    """Size of the node-local group sharing read-only CPU Engram tables."""
+    group = _ENGRAM_SHM if _ENGRAM_SHM is not None else _ENGRAM_DP
+    return group.world_size if group is not None else 1
+
+
 _DCP: GroupCoordinator | None = None
 
 
@@ -2128,6 +2150,51 @@ def _engram_dp_shard_size(
     return shard_size
 
 
+def _engram_shm_group_ranks(
+    all_ranks: torch.Tensor,
+    same_node_fn: Callable[[int], list[bool]] | None = None,
+) -> list[list[int]]:
+    """Partition ranks into node-local Engram read-only host-table groups.
+
+    ``all_ranks`` has shape ``(external_dp, dp, pp, pcp, tp)``. Ranks with the
+    same ``(external_dp, pp, tp)`` hold identical read-only Engram weight
+    shards, so co-located DP and PCP ranks on the same physical node can share
+    one CPU-offloaded table without mixing different PP or TP shards.
+
+    When ``same_node_fn`` is provided, it is invoked in deterministic ascending
+    anchor order (identical on every rank) to prevent collective deadlocks.
+    """
+    world_size = int(all_ranks.numel())
+    if same_node_fn is None:
+        node_of_rank = [0] * world_size
+    else:
+        node_of_rank = [-1] * world_size
+        next_node_id = 0
+        for anchor in range(world_size):
+            if node_of_rank[anchor] != -1:
+                continue
+            same_node = same_node_fn(anchor)
+            for r, is_same in enumerate(same_node):
+                if is_same and node_of_rank[r] == -1:
+                    node_of_rank[r] = next_node_id
+            if node_of_rank[anchor] == -1:
+                node_of_rank[anchor] = next_node_id
+            next_node_id += 1
+
+    # Group dims: (external_dp, pp, tp) own identical Engram shards across (dp, pcp).
+    shard_slices = all_ranks.permute(0, 2, 4, 1, 3).reshape(
+        -1, all_ranks.shape[1] * all_ranks.shape[3]
+    )
+    groups: list[list[int]] = []
+    for row in shard_slices.tolist():
+        by_node: dict[int, list[int]] = {}
+        for r in sorted(row):
+            by_node.setdefault(node_of_rank[r], []).append(r)
+        for node_id in sorted(by_node):
+            groups.append(by_node[node_id])
+    return groups
+
+
 def initialize_model_parallel(
     tensor_model_parallel_size: int = 1,
     pipeline_model_parallel_size: int = 1,
@@ -2306,6 +2373,48 @@ def initialize_model_parallel(
             engram_dp_size,
             tensor_model_parallel_size,
         )
+
+    # Build a dedicated node-local read-only host-table sharing group when
+    # PCP > 1 so co-located PCP/DP workers with the same (external_dp, pp, tp)
+    # shard share one CPU-offloaded table without widening _ENGRAM_DP.
+    global _ENGRAM_SHM
+    assert _ENGRAM_SHM is None, "engram shared-memory group is already initialized"
+    if (
+        prefill_context_model_parallel_size > 1
+        and engram_config is not None
+        and engram_config.cpu_offload
+        and engram_config.dp_shared_memory
+        and not engram_config.embedding_across_dp
+        and config.model_config is not None
+        and config.model_config.architecture == "DeepseekV41ForCausalLM"
+        and not enable_elastic_ep
+    ):
+        same_node_fn = (
+            None
+            if get_node_count() == 1
+            else lambda anchor: in_the_same_node_as(
+                get_world_group().cpu_group, anchor
+            )
+        )
+        shm_group_ranks = _engram_shm_group_ranks(all_ranks, same_node_fn)
+        if any(len(g) > 1 for g in shm_group_ranks):
+            _ENGRAM_SHM = init_model_parallel_group(
+                shm_group_ranks,
+                get_world_group().local_rank,
+                backend,
+                group_name="eshm",
+            )
+            logger.info(
+                "Engram node-local PCP/DP shared-memory group initialized: "
+                "ranks=%s (rank_in_group=%d/%d, PP=%d, TP=%d, PCP=%d, DP=%d)",
+                _ENGRAM_SHM.ranks,
+                _ENGRAM_SHM.rank_in_group,
+                _ENGRAM_SHM.world_size,
+                pipeline_model_parallel_size,
+                tensor_model_parallel_size,
+                prefill_context_model_parallel_size,
+                data_parallel_size,
+            )
 
     # Build the DCP model-parallel groups.
     global _DCP
@@ -2596,7 +2705,10 @@ def destroy_model_parallel():
         _PP_SINGLE_STAGE.destroy()
     _PP_SINGLE_STAGE = None
 
-    global _DP, _ENGRAM_DP
+    global _DP, _ENGRAM_DP, _ENGRAM_SHM
+    if _ENGRAM_SHM and _ENGRAM_SHM is not _ENGRAM_DP and _ENGRAM_SHM is not _DP:
+        _ENGRAM_SHM.destroy()
+    _ENGRAM_SHM = None
     if _ENGRAM_DP and _ENGRAM_DP is not _DP:
         _ENGRAM_DP.destroy()
     _ENGRAM_DP = None

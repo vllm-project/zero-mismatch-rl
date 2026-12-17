@@ -97,6 +97,8 @@ _SF_ARGS = (_QUANT_GROUP, True, True, True)
 
 def is_flashmla_mega_attn_supported() -> tuple[bool, str | None]:
     """Whether FlashMLA's fused mega-attention kernels are usable here."""
+    if envs.VLLM_BI_CROSS_ARCH:
+        return False, "FlashMLA mega attention disabled under VLLM_BI_CROSS_ARCH."
     is_available, maybe_reason = is_flashmla_sparse_supported()
     if not is_available:
         return False, maybe_reason

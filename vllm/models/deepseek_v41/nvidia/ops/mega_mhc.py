@@ -4,6 +4,7 @@
 import functools
 
 import torch
+from vllm import envs
 
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import (
@@ -16,6 +17,8 @@ from vllm.utils.deep_gemm import (
 @functools.cache
 def is_mega_mhc_supported(hidden_size: int, hc_mult: int) -> bool:
     """Return whether DeepGEMM can run the DSV4.1 shifted mHC kernel."""
+    if envs.VLLM_BI_CROSS_ARCH:
+        return False
     if not (
         is_deep_gemm_supported()
         and current_platform.is_device_capability_family(100)
@@ -44,6 +47,11 @@ def can_use_mega_mhc(
     )
 
 
+@functools.cache
+def _use_fixed_split_k() -> None:
+    _import_deep_gemm().use_deterministic_algorithms(True)
+
+
 def mhc_shifted_post_pre_deep_gemm(
     x: torch.Tensor,
     residual: torch.Tensor,
@@ -69,6 +77,8 @@ def mhc_shifted_post_pre_deep_gemm(
     new_post_mix = torch.empty_like(post_mix)
     new_comb_res_mix = torch.empty_like(comb_res_mix)
     y_bf16 = x.new_empty(num_tokens, hidden_size, dtype=torch.bfloat16)
+    if envs.VLLM_BATCH_INVARIANT:
+        _use_fixed_split_k()
     mega_mhc(
         x=x,
         residual=residual,
