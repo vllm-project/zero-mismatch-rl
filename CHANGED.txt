@@ -1,6 +1,9 @@
 experimental/lite/megatron/lite/model/qwen4/__init__.py
 experimental/lite/megatron/lite/model/qwen4/checkpoint.py
 experimental/lite/megatron/lite/model/qwen4/config.py
+experimental/lite/megatron/lite/model/qwen4/cp_ops.py
+experimental/lite/megatron/lite/model/qwen4/invariant_ops.py
+experimental/lite/megatron/lite/model/qwen4/lora.py
 experimental/lite/megatron/lite/model/qwen4/model.py
-experimental/lite/megatron/lite/model/qwen4/vllm_ops.py
+experimental/lite/megatron/lite/model/qwen4/triton_ple.py
 experimental/lite/megatron/lite/model/registry.py
