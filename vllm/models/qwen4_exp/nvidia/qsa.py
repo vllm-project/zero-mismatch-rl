@@ -57,13 +57,13 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.worker.workspace import current_workspace_manager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayerConfig,
     SparseCacheRole,
     get_kv_quant_mode,
 )
+from vllm.v1.worker.workspace import current_workspace_manager
 
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
@@ -82,8 +82,8 @@ from .ops.qsa_nvfp4 import (
     qsa_nvfp4_paged_attention,
     qsa_nvfp4_primts_attention,
     qsa_store_nvfp4_cache,
-    is_cake_qsa_available,
 )
+from .ops.qsa_nvfp4_triton import qsa_nvfp4_triton
 from .qsa_hisparse import (
     Qwen4ExpQSAHiSparseMetadata,
     Qwen4ExpQSAHiSparseMetadataBuilder,
@@ -223,6 +223,7 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
         if not self.use_flashinfer and not self.is_nvfp4:
             return
         page_size = kv_cache_spec.block_size
+        self.max_model_len = vllm_config.model_config.max_model_len
         self.max_seq_len_kv = (
             cdiv(vllm_config.model_config.max_model_len, page_size) * page_size
         )
@@ -297,26 +298,20 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
             seq_lens=cm.seq_lens[: cm.num_reqs],
         )
         if self.is_nvfp4 and cm.num_actual_tokens:
+            spec = cast(AttentionSpec, self.kv_cache_spec)
             is_prefill = cm.max_query_len > self.max_decode_query_len
-            # On SM100, CAKE tcgen05 beats PrimTS (+ tail-zeroing) for small-bs
-            # decode (q_len=1 <= 32 tokens, MTP verify q_len>1 <= 16 tokens).
-            # Leave nvfp4_primts=None so forward() dispatches CAKE without
-            # paying PrimTS metadata/plan overhead.
-            if not current_platform.is_device_capability_family(100) or (
-                not envs.VLLM_BATCH_INVARIANT
-                and not is_prefill
-                and is_cake_qsa_available()
-                and cm.num_actual_tokens <= (32 if cm.max_query_len == 1 else 16)
-            ):
+            # SM100 runs PrimTS; SM89-90 use FlashInfer's default paged kernel
+            # and SM11x-12x the Triton split-K kernel.
+            if not current_platform.is_device_capability_family(100):
                 return metadata
             metadata.nvfp4_primts = build_qsa_nvfp4_primts_metadata(
                 cm.query_start_loc_cpu[: cm.num_reqs + 1].tolist(),
                 self.num_heads,
-                self.kv_cache_spec.num_kv_heads,
-                self.kv_cache_spec.head_size,
-                self.kv_cache_spec.block_size,
+                spec.num_kv_heads,
+                spec.head_size,
+                spec.block_size,
                 min(
-                    cm.block_table_tensor.shape[1] * self.kv_cache_spec.block_size,
+                    cm.block_table_tensor.shape[1] * spec.block_size,
                     self.max_seq_len_kv,
                 ),
                 self.block_topk,
@@ -337,6 +332,11 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
                     else None
                 ),
                 num_decode_tokens=num_decode_tokens if is_prefill else 0,
+                max_active_seq_len=(
+                    int(cm.seq_lens_cpu_upper_bound[: cm.num_reqs].max().item())
+                    if cm.seq_lens_cpu_upper_bound is not None
+                    else cm.max_seq_len
+                ),
                 workspace_buffer=current_workspace_manager().get_persistent(
                     "qsa_nvfp4_primts_workspace",
                     (self._primts_ws_bytes,),
@@ -469,13 +469,7 @@ class Qwen4ExpQSAImpl(
             if head_size != 256:
                 raise NotImplementedError("QSA NVFP4 requires head_dim=256")
             cap = current_platform.get_device_capability()
-            if current_platform.is_device_capability_family(120):
-                if not is_cake_qsa_available():
-                    raise RuntimeError(
-                        "QSA NVFP4 on SM12x requires cake_qsa_nvfp4 kernel sources "
-                        "(run `python3 tools/install_cake_qsa_nvfp4.py`)"
-                    )
-            elif cap is None or cap < (8, 9) or cap.major not in (8, 9, 10):
+            if cap is None or cap < (8, 9) or cap.major > 12:
                 raise NotImplementedError(f"QSA NVFP4 is not supported on {cap}")
         self.cache_head_size = (
             nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size
@@ -549,10 +543,25 @@ class Qwen4ExpQSAImpl(
             key_cache, value_cache = kv_cache.transpose(1, 2).split(
                 self.cache_head_size, dim=-1
             )
+            if current_platform.has_device_capability(110):
+                qsa_nvfp4_triton(
+                    query,
+                    key_cache,
+                    value_cache,
+                    block_indices,
+                    attn_metadata.block_table,
+                    token_to_req,
+                    positions,
+                    layer.indexer.compress_ratio,
+                    out,
+                    output_gate,
+                )
+                return output
             primts_meta = nvidia_metadata.nvfp4_primts
             if primts_meta is not None:
                 assert nvidia_metadata.seq_lens is not None
-                # Clear K/V together using the written extent, not an MTP reused position.
+                # Clear K/V together using the written extent, not an MTP
+                # reused position.
                 _zero_partial_tail_kernel[(nvidia_metadata.seq_lens.numel(),)](
                     kv_cache,
                     attn_metadata.block_table,

@@ -12,9 +12,11 @@ vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
 vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py
 vllm/models/qwen4_exp/nvidia/ops/qsa_prepare.py
 vllm/models/qwen4_exp/nvidia/qsa.py
+vllm/third_party/flash_linear_attention/ops/fused_gdn_prefill_post_conv.py
 vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py
 vllm/third_party/flash_linear_attention/ops/gdn_bi_chunk_cuda.py
 vllm/third_party/flash_linear_attention/ops/gdn_bi_cuda.py
+vllm/third_party/flash_linear_attention/ops/gdn_bi_cute_decode.py
 vllm/third_party/flash_linear_attention/ops/layernorm_guard.py
 vllm/v1/attention/backends/gdn_attn.py
 vllm/v1/attention/backends/short_conv_attn.py
