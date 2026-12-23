@@ -59,11 +59,11 @@ Median time per step after step 1: 205 s (rollout 96 s, update 86 s, weight sync
 
 ## Code branches
 
-- vLLM: [`vllm/glm-5.4`](../../../../tree/vllm/glm-5.4) ([changes](../../../../commit/vllm/glm-5.4)), on
+- vLLM: [`vllm/glm-5.4`](../../../../tree/vllm/glm-5.4) ([changes](../../../../commit/3f07557c75ab942b4dd19a253542a50ec0be5164)), on
   [vllm#77220](https://github.com/vllm-project/vllm/pull/77220) at `bc23175b007f`
 - Megatron-LM (mLite): [`megatron/glm-5.4`](../../../../tree/megatron/glm-5.4)
-  ([changes](../../../../commit/megatron/glm-5.4)), on the `megatron/deepseek-v4.1-flash` branch
-- verl: [`verl/glm-5.4`](../../../../tree/verl/glm-5.4) ([changes](../../../../commit/verl/glm-5.4)), on
+  ([changes](../../../../commit/5d19e2150bd5cae972655ea2c3d77588364e191f)), on the `megatron/deepseek-v4.1-flash` branch
+- verl: [`verl/glm-5.4`](../../../../tree/verl/glm-5.4) ([changes](../../../../commit/07037cd22962fc49bf9b9c022d43c56bb5782219)), on
   verl-project/verl@45cbfcfa7767
 
 The branches match the code of the run, except that a few comments were reworded, one debug file name was

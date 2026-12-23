@@ -142,7 +142,7 @@ invariance there.
 | Kimi-K3.1 | [`vllm/kimi-k3.1`](../../tree/vllm/kimi-k3.1) | [`megatron/kimi-k3.1`](../../tree/megatron/kimi-k3.1) | [`verl/kimi-k3.1`](../../tree/verl/kimi-k3.1) | — |
 | Qwen4-35B-A3B | [`vllm/qwen4-35b-a3b`](../../tree/vllm/qwen4-35b-a3b) ([changes](../../commit/vllm/qwen4-35b-a3b)) | [`megatron/qwen4-35b-a3b`](../../tree/megatron/qwen4-35b-a3b) ([changes](../../commit/megatron/qwen4-35b-a3b)) | — | [`skyrl/qwen4-35b-a3b`](../../tree/skyrl/qwen4-35b-a3b) ([changes](../../commit/skyrl/qwen4-35b-a3b)) |
 | Qwen4-35B-A3B (ROCm, [results](cases/qwen4-35b-a3b/rocm.md)) | [`vllm/qwen4-35b-a3b-rocm`](../../tree/vllm/qwen4-35b-a3b-rocm) ([changes](../../commit/vllm/qwen4-35b-a3b-rocm)) | [`megatron/qwen4-35b-a3b-rocm`](../../tree/megatron/qwen4-35b-a3b-rocm) ([changes](../../commit/megatron/qwen4-35b-a3b-rocm)) | — | [`skyrl/qwen4-35b-a3b-rocm`](../../tree/skyrl/qwen4-35b-a3b-rocm) ([changes](../../commit/skyrl/qwen4-35b-a3b-rocm)) |
-| GLM-5.4 | [`vllm/glm-5.4`](../../tree/vllm/glm-5.4) ([changes](../../commit/vllm/glm-5.4)) | [`megatron/glm-5.4`](../../tree/megatron/glm-5.4) ([changes](../../commit/megatron/glm-5.4)) | [`verl/glm-5.4`](../../tree/verl/glm-5.4) ([changes](../../commit/verl/glm-5.4)) | — |
+| GLM-5.4 | [`vllm/glm-5.4`](../../tree/vllm/glm-5.4) ([changes](../../commit/3f07557c75ab942b4dd19a253542a50ec0be5164)) | [`megatron/glm-5.4`](../../tree/megatron/glm-5.4) ([changes](../../commit/5d19e2150bd5cae972655ea2c3d77588364e191f)) | [`verl/glm-5.4`](../../tree/verl/glm-5.4) ([changes](../../commit/07037cd22962fc49bf9b9c022d43c56bb5782219)) | — |
 
 Clone only the branch you need; code branches contain full framework trees:
 
