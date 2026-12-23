@@ -114,6 +114,24 @@ register_model(
 )
 
 
+register_model(
+    "deepseek_v41",
+    package="megatron.lite.model.deepseek_v41",
+    hf_model_types=["deepseek_v41", "deepseek_v41_text"],
+    impls={
+        "lite": "megatron.lite.model.deepseek_v41.lite.protocol",
+        "vllm": "megatron.lite.model.deepseek_v41.vllm.protocol",
+    },
+)
+
+register_model(
+    "glm_loop",
+    package="megatron.lite.model.glm_loop",
+    hf_model_types=["glm_loop", "glm_loop_text"],
+    impls={"vllm": "megatron.lite.model.glm_loop.vllm.protocol"},
+)
+
+
 # ---------------------------------------------------------------------------
 # Lookup functions
 # ---------------------------------------------------------------------------

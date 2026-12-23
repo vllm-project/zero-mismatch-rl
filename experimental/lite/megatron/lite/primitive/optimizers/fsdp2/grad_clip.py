@@ -12,10 +12,16 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
-from transformer_engine.pytorch.optimizers import (  # pyright: ignore[reportMissingImports]
-    multi_tensor_applier,
-    multi_tensor_l2norm,
-)
+try:  # images without Transformer Engine (e.g. a vLLM serving image) use per-tensor torch norms
+    from transformer_engine.pytorch.optimizers import (  # pyright: ignore[reportMissingImports]
+        multi_tensor_applier,
+        multi_tensor_l2norm,
+    )
+except ModuleNotFoundError as exc:
+    if exc.name not in ("transformer_engine", "transformer_engine.pytorch",
+                        "transformer_engine.pytorch.optimizers"):
+        raise
+    multi_tensor_applier = multi_tensor_l2norm = None
 
 try:  # pragma: no cover - import availability is PyTorch-version dependent.
     from torch.distributed.tensor import DTensor, Partial, Replicate
@@ -202,7 +208,9 @@ def fused_sq_sum(
         if _is_fused_eligible(tensor):
             buckets[(tensor.dtype, tensor.device)].append(tensor)
         else:
-            total += torch.linalg.vector_norm(tensor, 2.0, dtype=dtype).pow_(2).to(device)
+            # without TE every tensor takes this path; accumulate it in float64
+            acc = torch.float64 if multi_tensor_applier is None else dtype
+            total += torch.linalg.vector_norm(tensor, 2.0, dtype=acc).pow_(2).to(device=device, dtype=dtype)
     for (_bucket_dtype, bucket_device), bucket in buckets.items():
         noop_flag = torch.zeros(1, dtype=torch.int, device=bucket_device)
         norm, _ = multi_tensor_applier(multi_tensor_l2norm, noop_flag, [bucket], False)
@@ -213,7 +221,7 @@ def fused_sq_sum(
 def _is_fused_eligible(tensor: torch.Tensor) -> bool:
     # The kernel needs contiguous CUDA input, and a contiguous() copy here would cost
     # the allocation we are avoiding. Tests patch this to reach the bucket path on CPU.
-    return tensor.is_cuda and tensor.is_contiguous()
+    return multi_tensor_applier is not None and tensor.is_cuda and tensor.is_contiguous()
 
 
 def _group_local_sq_sum(
