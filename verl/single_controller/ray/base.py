@@ -655,11 +655,18 @@ class RayWorkerGroup(WorkerGroup):
         cia_name = match.group(1) if match else cia_name  # "ActorClass(Obj)" -> "Obj"
         name = f"{self.name_prefix}{cia_name}_{pg_idx}:{local_rank}"  # e.g. Worker_2:5
 
+        from verl.utils.sync_profile import nsight_options
+
+        sync_nsight = nsight_options([rank]) if self.device_name == "cuda" else None
         if self.profile_steps and self.device_name == "cuda":
+            if sync_nsight is not None:
+                raise ValueError("VERL_SYNC_PROFILE and global_profiler steps both own the nsys capture; use one")
             runtime_env = {
                 "env_vars": env_vars,
                 "nsight": self.worker_nsight_options,
             }
+        elif sync_nsight is not None:  # VERL_SYNC_PROFILE: this rank's trainer worker runs under nsys
+            runtime_env = {"env_vars": env_vars, "nsight": sync_nsight}
         else:
             runtime_env = {"env_vars": env_vars}
         ray_cls_with_init.update_options({"runtime_env": runtime_env, "name": name})

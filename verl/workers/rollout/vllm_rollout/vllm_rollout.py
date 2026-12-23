@@ -26,6 +26,7 @@ When working with Megatron:
 - After inference, all the parameters that doesn't belong to this pp rank is freed.
 """
 
+import asyncio
 import logging
 import os
 import time
@@ -219,11 +220,33 @@ class ServerAdapter(BaseRollout):
         )
         start_time = time.time()
 
-        future = await self._execute_method(
-            "update_weights_from_ipc",
-            non_block=True,
-            kwargs={**kwargs, "use_shm": self.use_shm},
-        )
+        checkpoint_format = kwargs.pop("checkpoint_format", False)
+        served = kwargs.pop("served", None)
+        sent = None
+        trailer = None
+        if checkpoint_format:
+            # Full-weight sync: this rank's receiver checks the bytes it got against the manifest and its post-load
+            # weights against the trainer's P(payload) digests (``served``), and answers this rank's sender.
+            from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import DigestBatch, manifest_hash
+
+            sent = DigestBatch()
+
+            def counted(stream):
+                for name, tensor in stream:
+                    sent.add(name, tensor)
+                    yield name, tensor
+
+            def trailer():
+                return {"manifest": manifest_hash(sent.result()), "served": served()}
+
+            weights = counted(weights)
+            future = await self._execute_method("update_checkpoint_weights_from_ipc", non_block=True)
+        else:
+            future = await self._execute_method(
+                "update_weights_from_ipc",
+                non_block=True,
+                kwargs={**kwargs, "use_shm": self.use_shm},
+            )
 
         bucket_size_mb = self.config.checkpoint_engine.update_weights_bucket_megabytes
         sender = BucketedWeightSender(
@@ -231,19 +254,32 @@ class ServerAdapter(BaseRollout):
             bucket_size_mb=bucket_size_mb,
             use_shm=self.use_shm,
         )
-        await sender.async_send_weights(weights)
-
-        if future is not None:
-            await future
+        send_task = asyncio.create_task(sender.async_send_weights(weights, trailer=trailer))
+        try:
+            if future is None:
+                await send_task
+            else:
+                await asyncio.gather(send_task, future)
+        finally:
+            if not send_task.done():
+                send_task.cancel()
+                await asyncio.gather(send_task, return_exceptions=True)
 
         # reset caches after updating weights
         if self._has_server:
             await self.server_handle.clear_kv_cache.remote()
-            if global_steps is not None:
+            if global_steps is not None and not checkpoint_format:
                 await self.server_handle.set_global_steps.remote(global_steps)
 
         if self.replica_rank == 0 and self.rollout_rank == 0:
             logger.info(f"update_weights done, time cost: {time.time() - start_time:.2f}s")
+        if checkpoint_format:
+            return manifest_hash(sent.result())
+
+    async def commit_version(self, global_steps: int):
+        """Full-weight sync: set the policy version once every rank's load proof passed."""
+        if self._has_server and global_steps is not None:
+            await self.server_handle.set_global_steps.remote(global_steps)
 
     def _get_server_name_prefix(self) -> str:
         """Return the Ray actor name prefix matching the rollout type (e.g. 'vllm_')."""

@@ -139,7 +139,13 @@ class vLLMHttpServer:
 
         self.config = self._init_config(config)
         self.model_config = self._init_model_config(model_config)
+        # Colocated trainer shares this rollout's weight allocations (it holds no base copy of its own).
+        self._share_weights_dir = os.environ.get("VERL_ROLLOUT_SHARE_WEIGHTS_DIR") or None
         self._validate_configs()
+        transfer = (self.config.get("engine_kwargs", {}).get("vllm") or {}).get("weight_transfer_config") or {}
+        if transfer.get("backend") == "verl_ipc":
+            # full-weight sync reloads in place by default; MegaMoE models need VLLM_RELOAD_MODE=layerwise
+            os.environ.setdefault("VLLM_RELOAD_MODE", "direct")
 
         if self.config.full_determinism:
             from verl.workers.engine.utils import enable_full_determinism
@@ -230,7 +236,7 @@ class vLLMHttpServer:
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ):
-        await self.engine.collective_rpc(
+        return await self.engine.collective_rpc(
             method=method,
             timeout=timeout,
             args=args,
@@ -370,10 +376,13 @@ class vLLMHttpServer:
             dp_args = {
                 "data_parallel_size": self.config.data_parallel_size,
                 "data_parallel_size_local": data_parallel_size_local,
-                "data_parallel_start_rank": self.node_rank * data_parallel_size_local,
                 "data_parallel_address": self._master_address,
                 "data_parallel_rpc_port": self._dp_rpc_port,
             }
+            # On the API node, an explicit start rank selects hybrid LB in vLLM.
+            # Our remote nodes are headless, so retain centralized/internal LB.
+            if self.node_rank > 0:
+                dp_args["data_parallel_start_rank"] = self.node_rank * data_parallel_size_local
             args.update(dp_args)
 
         args.update({"enable_expert_parallel": self.config.expert_parallel_size > 1})
@@ -481,6 +490,12 @@ class vLLMHttpServer:
                 "banned_token_ids": get_vision_placeholder_token_ids(self.model_config.processor),
             },
         )
+        if self.lora_as_adapter and self.config.data_parallel_size > 1:
+            await engine_client.collective_rpc(method="install_dp_dummy_lora_guard")
+        if self._share_weights_dir:
+            await engine_client.collective_rpc(
+                method="export_weights_for_sharing", kwargs={"out_dir": self._share_weights_dir}
+            )
 
         build_app_sig = inspect.signature(build_app)
         supported_tasks: tuple[Any, ...] = ()
@@ -599,6 +614,8 @@ class vLLMHttpServer:
         sampling_params["logprobs"] = 0 if sampling_params.pop("logprobs", False) else None
         sampling_params.setdefault("repetition_penalty", self.config.get("repetition_penalty", 1.0))
         sampling_params.setdefault("ignore_eos", self.config.get("ignore_eos", False))
+        if self.config.get("stop") is not None:
+            sampling_params.setdefault("stop", list(self.config.stop))
         # Inject per-request seed for deterministic sampling when full_determinism is enabled.
         if self.config.full_determinism:
             sampling_params.setdefault("seed", self.replica_rank + self.config.seed)
@@ -795,7 +812,13 @@ class vLLMHttpServer:
         if self.node_rank != 0:
             return
 
-        if self.rollout_mode == RolloutMode.HYBRID:
+        if self.rollout_mode == RolloutMode.HYBRID and self._share_weights_dir:
+            # Weights never left the device (shared with the trainer); only the KV cache comes back.
+            if "kv_cache" in (tags or self._get_wake_up_tags()):
+                await self.engine.wake_up(tags=["kv_cache"])
+                await self.engine.resume_generation()
+                await self.engine.reset_prefix_cache(reset_connector=True)
+        elif self.rollout_mode == RolloutMode.HYBRID:
             # engine.wake_up() broadcasts via the DP coordinator to ALL EngineCore
             # processes across all DP shards (unlike collective_rpc which only reaches
             # TP workers within a single shard).
@@ -816,7 +839,11 @@ class vLLMHttpServer:
         if self.node_rank != 0 or not self.config.free_cache_engine:
             return
 
-        if self.rollout_mode == RolloutMode.HYBRID:
+        if self.rollout_mode == RolloutMode.HYBRID and self._share_weights_dir:
+            # The weights are also the trainer's: discard the KV cache only.
+            await self.engine.pause_generation(mode="wait", clear_cache=True)
+            await self.engine.release_kv_cache_memory()
+        elif self.rollout_mode == RolloutMode.HYBRID:
             await self._sleep_hybrid()
         elif self.rollout_mode == RolloutMode.COLOCATED:
             await self.engine.sleep(level=1)
@@ -1129,6 +1156,7 @@ class vLLMHttpServer:
             sleep_level = 1
         else:
             sleep_level = 2
+        print(f"GLM5_SLEEP level={sleep_level} replica={self.replica_rank}", flush=True)
         await self.engine.sleep(level=sleep_level)
         await self.engine.reset_encoder_cache()
 
@@ -1189,13 +1217,22 @@ class vLLMReplica(RolloutReplica):
                 **{var: "1" for var in get_platform().ray_noset_envvars()},
                 **get_platform().rollout_env_vars(),
             }
+            runtime_env = {"env_vars": env_vars}
+            # VERL_SYNC_PROFILE: this node's engine processes run under one nsys session if one of its ranks is
+            # selected (select at most one rank per node: the first stop ends the session's collection)
+            from verl.utils.sync_profile import nsight_options
+
+            base = (self.replica_rank * nnodes + node_rank) * gpus_per_replica_node
+            sync_nsight = nsight_options(range(base, base + gpus_per_replica_node))
+            if sync_nsight is not None and not (self.is_reward_model or self.is_teacher_model):
+                runtime_env["nsight"] = sync_nsight
 
             server = self.server_class.options(
                 scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
                     node_id=node_id,
                     soft=False,
                 ),
-                runtime_env={"env_vars": env_vars},
+                runtime_env=runtime_env,
                 name=name,
                 max_concurrency=self.max_concurrency,
             ).remote(

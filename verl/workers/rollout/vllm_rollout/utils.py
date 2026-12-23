@@ -11,14 +11,21 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import collections
+import contextlib
 import ctypes
+import dataclasses
+import functools
 import json
 import logging
 import os
 import platform
+import re
 import signal
 import threading
+import time
 from collections.abc import Mapping
+import types
 from types import MethodType
 from typing import Any, Literal, Optional, get_args
 
@@ -30,6 +37,12 @@ from verl.utils.vllm import TensorLoRARequest, VLLMHijack, resolve_weight_name
 from verl.utils.vllm.patch import patch_vllm_moe_model_weight_loader
 from verl.utils.vllm.vllm_quant_utils import apply_vllm_quant_patches, is_fp8_model, load_quanted_weights
 from verl.workers.rollout.vllm_rollout.weight_update_utils import apply_buffer_updates, split_buffer_updates
+
+try:
+    from vllm.distributed.weight_transfer.base import WeightTransferEngine
+    from vllm.distributed.weight_transfer.factory import WeightTransferEngineFactory
+except ImportError:
+    WeightTransferEngine = None
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -229,6 +242,32 @@ class vLLMColocateWorkerExtension:
             # patch weight loader to support MoE model
             patch_vllm_moe_model_weight_loader(model)
 
+    def install_dp_dummy_lora_guard(self):
+        """An idle DP engine runs ``execute_dummy_batch`` while the others serve requests. vLLM's dummy
+        run registers a dummy LoRA and then calls ``remove_all_adapters()``, which drops the synced RL
+        adapter on that engine. Keep the registered adapters and re-register them after the dummy batch.
+        The extension follows the worker class in the MRO, so the method is shadowed on the instance."""
+        import types
+
+        inner = type(self).execute_dummy_batch
+
+        def guarded(this):
+            lm = getattr(this.model_runner, "lora_manager", None)
+            if lm is None or not lm.list_adapters():
+                return inner(this)
+            am = lm._adapter_manager
+            saved = [am._registered_adapters[i] for i in sorted(lm.list_adapters())]
+            try:
+                return inner(this)
+            finally:
+                have = lm.list_adapters()
+                for m in saved:
+                    if m.id not in have:
+                        am.add_adapter(m)
+
+        self.execute_dummy_batch = types.MethodType(guarded, self)
+        return True
+
     def update_weights_from_ipc(self, peft_config: dict = None, base_sync_done=False, use_shm: bool = False):
         """Update the weights of the rollout model."""
         from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightReceiver
@@ -336,6 +375,15 @@ class vLLMColocateWorkerExtension:
             for model, model_config in self._iter_all_models_with_config():
                 process_weights_after_loading(model, model_config, self.device)
 
+    def update_checkpoint_weights_from_ipc(self):
+        """Full-weight update in checkpoint format (FP8 codes + block scales), through vLLM's weight-update session
+        (``start_weight_update`` / ``update_weights`` / ``finish_weight_update``) with the ``verl_ipc`` engine.
+        Each rank receives its own tensors from its colocated sender (EP ranks hold different experts). A failure
+        raises here and is fatal for the caller (restart the engine)."""
+        self.start_weight_update()
+        self.update_weights({"zmq_handle": self._get_zmq_handle()})
+        self.finish_weight_update()
+
     def _apply_buffer_updates_all_models(self, buffer_updates, main_named_buffers):
         """Apply buffer updates to the main model and any synced MTP drafter.
 
@@ -432,6 +480,14 @@ class SuppressSignalInThread:
         signal.signal = self.original_signal
 
 
+@functools.lru_cache(maxsize=1)
+def _optional_bool_vllm_args() -> set[str]:
+    """Find flags whose omitted None default may resolve to True."""
+    from vllm.engine.arg_utils import AsyncEngineArgs
+
+    return {f.name for f in dataclasses.fields(AsyncEngineArgs) if set(get_args(f.type)) == {bool, type(None)}}
+
+
 def build_cli_args_from_config(config: dict[str, Any]) -> list[str]:
     """
     Convert a config dictionary to CLI arguments for vLLM server.
@@ -439,7 +495,7 @@ def build_cli_args_from_config(config: dict[str, Any]) -> list[str]:
     Handles different value types appropriately:
     - None: skipped
     - bool True: adds '--key'
-    - bool False: skipped
+    - bool False: '--no-key' for optional bool engine args, otherwise skipped
     - list: expands to '--key item1 item2 ...'
     - empty list: skipped (vLLM uses nargs="+" which requires at least one value)
     - dict: JSON serialized
@@ -458,6 +514,8 @@ def build_cli_args_from_config(config: dict[str, Any]) -> list[str]:
         if isinstance(v, bool):
             if v:
                 cli_args.append(f"--{k}")
+            elif k.replace("-", "_") in _optional_bool_vllm_args():
+                cli_args.append(f"--no-{k}")
         elif isinstance(v, list):
             if not v:
                 # Skip empty lists - vLLM uses nargs="+" which requires at least one value
@@ -525,3 +583,538 @@ def extract_prompt_logprobs(output: RequestOutput, num_prompt_logprobs: Optional
 
     result_dict["prompt_ids"] = prompt_ids_ls
     result_dict["prompt_logprobs"] = prompt_logprobs_ls
+
+
+@dataclasses.dataclass
+class VerlIPCInitInfo:
+    pass
+
+
+@dataclasses.dataclass
+class VerlIPCUpdateInfo:
+    zmq_handle: str
+
+
+class VerlIPCWeightTransferEngine(WeightTransferEngine or object):
+    """vLLM weight-transfer engine for verl's colocated bucketed CUDA-IPC stream (``weight_transfer_config`` backend
+    ``verl_ipc``).
+
+    vLLM picks the reload mode when it loads the model (``VLLM_RELOAD_MODE``). ``direct``: every bucket is written in
+    place, and later syncs may use a load plan. ``layerwise`` (models with MegaMoE experts, whose weights live outside
+    the module tree): vLLM keeps the tensors of a layer until all of them arrived, so every received tensor is copied
+    out of the bucket before it is loaded (the sender reuses the bucket after each reply), and there is no load plan.
+
+    ``update_weights`` loads every bucket into the model and checks the received bytes against the
+    sender's manifest; the last bucket stays unanswered until ``finish_weight_update`` has rerun the post-load
+    processing and compared every served tensor with the trainer's ``P(payload)`` digests and every Triton MoE
+    quant-config scale with its parameter. The verdict then goes back to this rank's sender; a failure also raises.
+
+    Load plan (direct reload only; ``VERL_IPC_LOAD_PLAN``, default on): the first sync loads through
+    ``load_weights``; once it has passed every check, its stream (name, dtype, shape per bucket, in order) is
+    recorded and the next ``start_weight_update`` traces vLLM's load plan from that record once
+    (``plan_loads``, data-free) and every later bucket loads through ``load_planned`` (direct batched copies;
+    fallback names still through ``load_weights``, in arrival order). A planned sync must send exactly the recorded
+    stream, bucket by bucket: the same (name, dtype, shape) at every position and the same bucket boundaries (so
+    fallbacks reach ``load_weights`` in the same order and groups); anything else fails the sync. A sync that fails
+    after the plan exists, or a failed planning, drops the plan. A failed sync (planning, receive or finish) leaves
+    the model mid-reload, so it is fatal for this engine, as for every verl_ipc update: every later
+    ``start_weight_update`` refuses until the engine is restarted.
+    ``VERL_SYNC_TIMING=1`` prints a per-sync time split (``GLM5_RECEIVER_TIMING``).
+    """
+
+    init_info_cls = VerlIPCInitInfo
+    update_info_cls = VerlIPCUpdateInfo
+    supports_draft_weight_update = False
+
+    def __init__(self, config, vllm_config, device, model):
+        super().__init__(config, vllm_config, device, model)
+        self._receiver = None
+        self._received = {}
+        self._addresses = None
+        self._derived = None  # this sync's derived_addresses, taken at its start
+        self._syncs = 0
+        self._plan = None  # vLLM LoadPlan, from the second sync on
+        self._planned = None  # the recorded stream the plan was traced for: one list of (name, dtype, shape) per bucket
+        self._direct = None  # whether vLLM reloads this model directly (read at the start of every sync)
+        self._stream = []  # this sync's buckets, each a list of (name, dtype, shape), in arrival order
+        self._recorded = None  # the stream of the last sync that finished and passed every check, unplanned
+        self._no_plan = None  # why the plan was dropped for good
+        self._failed = None  # why an earlier sync failed: the engine refuses every later sync
+        self._timing = {}
+        self._capture = None  # VERL_SYNC_PROFILE: this process's capture of one sync (verl.utils.sync_profile)
+        self._steps = count_graph_modes(vllm_config)  # model steps by CUDA graph mode since the last sync, or None
+
+    def init_transfer_engine(self, init_info):
+        pass
+
+    def start_weight_update(self):
+        from vllm.model_executor.model_loader.reload import start_reload
+        from vllm.model_executor.model_loader.reload.direct import reloads_directly
+
+        from verl.utils import sync_profile
+
+        if self._failed is not None:
+            raise RuntimeError(f"verl_ipc: an earlier sync failed ({self._failed[:300]}); restart the engine")
+        self._window_t0 = time.perf_counter()  # receiver window: this call to the end of the finish (timing only)
+        if self._capture is None:
+            self._capture = sync_profile.Capture("engine", _dist_rank())
+        self._capture.begin(self._syncs)
+        from verl.utils.vllm import vllm_fp8_utils
+
+        h2a = vllm_fp8_utils.set_weight_sync_index(self._syncs)
+        if self._syncs < 2 or os.environ.get(vllm_fp8_utils._H2A_ENV):
+            print(f"GLM5_RECEIVER_SWITCH sync={self._syncs} h2a={int(h2a)}", flush=True)
+        self._abandon("a new weight update started before this one finished")
+        self._received = {}
+        if self._steps is not None:
+            print(rollout_path_line(self._syncs, self.vllm_config, self.model, self._steps), flush=True)
+            self._steps.clear()
+        self._direct = reloads_directly(self.model)
+        print(f"GLM5_RELOAD_MODE sync={self._syncs} mode={'direct' if self._direct else 'layerwise'}", flush=True)
+        t0 = time.perf_counter()
+        with sync_profile.nvtx("engine/addresses"):
+            if self._addresses is None:  # the storages the captured graphs read
+                self._addresses = tensor_addresses(self.model)
+            self._derived = derived_addresses(self.model) if _derived_check_enabled() else None
+        t1 = time.perf_counter()
+        with sync_profile.nvtx("engine/start_reload"):
+            start_reload(self.model)
+        t2 = time.perf_counter()
+        if (self._direct and self._plan is None and self._recorded and self._no_plan is None
+                and os.environ.get("VERL_IPC_LOAD_PLAN", "1") == "1"):
+            with sync_profile.nvtx("engine/plan_build"):
+                self._build_plan(self._recorded)
+        self._stream = []
+        self._timing = {"addresses": t1 - t0, "start_reload": t2 - t1, "plan_build": time.perf_counter() - t2}
+
+    def _build_plan(self, stream):
+        """Trace the load plan for ``stream`` (the previous sync's record); call right after ``start_reload``."""
+        from vllm.distributed.weight_transfer.base import ParamMeta
+        from vllm.model_executor.model_loader.reload import plan_loads
+
+        t0 = time.perf_counter()
+        flat = [x for bucket in stream for x in bucket]
+        try:
+            self._plan = plan_loads(self.model, [ParamMeta(n, d, s) for n, d, s in flat])  # refuses duplicates
+        except Exception as e:
+            self._drop_plan(f"planning failed: {e!r}")
+            self._failed = f"planning failed: {e!r}"
+            e.add_note("verl_ipc: load planning failed after start_reload; restart the engine")
+            raise
+        self._planned = [list(bucket) for bucket in stream]
+        fallback = [n for n, e in self._plan.entries.items() if e.writes is None]
+        print(f"GLM5_RECEIVER_PLAN build_s={time.perf_counter() - t0:.2f} names={len(flat)} buckets={len(stream)} "
+              f"fallback={len(fallback)} fallback_names={','.join(fallback[:10]) or '-'}", flush=True)
+
+    def _drop_plan(self, why):
+        if self._no_plan is None:
+            print(f"GLM5_RECEIVER_PLAN dropped: {why[:500]}", flush=True)
+        self._plan, self._planned, self._no_plan = None, None, why
+
+    def _abandon(self, why):
+        receiver, self._receiver = self._receiver, None
+        if receiver is not None and self._plan is not None:
+            self._drop_plan(f"abandoned: {why}")
+        if receiver is not None:
+            with contextlib.suppress(Exception):  # the old sender may be gone
+                receiver.reply({"ok": False, "error": why})
+
+    def receive_weights(self, update_info):
+        from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import (
+            BucketedWeightReceiver,
+            DigestBatch,
+            manifest_hash,
+        )
+
+        from vllm.model_executor.model_loader.reload import load_planned
+
+        from verl.utils.sync_profile import nvtx
+
+        timing = self._timing
+        clock = time.perf_counter
+
+        def load(weights, is_last):
+            with nvtx("engine/bucket"):
+                _load(weights, is_last)
+
+        def _load(weights, is_last):
+            t0 = clock()
+            got = [(n, t.dtype, tuple(t.shape)) for n, t in weights]
+            k = len(self._stream)
+            self._stream.append(got)
+            if self._planned is not None:
+                want = self._planned[k] if k < len(self._planned) else None
+                if got != want:
+                    first = next((i for i, x in enumerate(got) if want is None or i >= len(want) or x != want[i]),
+                                 len(got))
+                    self._drop_plan(f"sync stream differs from the plan at bucket {k}")
+                    raise RuntimeError(f"verl_ipc: bucket {k} differs from the planned stream at position {first} "
+                                       f"(got {got[first] if first < len(got) else 'end'}, planned "
+                                       f"{want[first] if want is not None and first < len(want) else 'end'}); "
+                                       "restart the engine")
+            batch = DigestBatch()  # resolved before this bucket is answered: the sender then reuses it
+            with nvtx("engine/stream_digest_launch"):
+                batch.add_many(weights)  # the bucket's tensors view one buffer: one fused digest launch
+            t1 = clock()
+            with nvtx("engine/load"):
+                if self._plan is not None:
+                    load_planned(self.model, self._plan, weights)
+                elif self._direct:
+                    self.model.load_weights(weights)
+                else:  # layerwise reload holds a layer's tensors past this bucket
+                    self.model.load_weights([(n, t.clone()) for n, t in weights])
+            t2 = clock()
+            with nvtx("engine/digest_wait"):
+                self._received.update(batch.result())
+            t3 = clock()
+            for key, dt in (("check", t1 - t0), ("load", t2 - t1), ("digest_wait", t3 - t2)):
+                timing[key] = timing.get(key, 0.0) + dt
+            timing["buckets"] = timing.get("buckets", 0) + 1
+            if is_last and manifest_hash(self._received) != receiver.trailer["manifest"]:
+                raise RuntimeError("received bytes differ from the sent payload")
+
+        receiver = BucketedWeightReceiver(zmq_handle=update_info.zmq_handle, device=self.device)
+        try:
+            receiver.receive_weights(load, defer_last_reply=True)
+        except Exception as e:
+            if self._plan is not None:
+                self._drop_plan(f"receive failed: {e!r}")
+            self._failed = f"receive failed: {e!r}"
+            if self._capture is not None:
+                self._capture.end(False)
+            raise
+        self._receiver = receiver
+
+    def finish_weight_update(self):
+        from vllm.model_executor.model_loader.reload import finish_reload
+
+        from verl.utils.sync_profile import nvtx
+
+        receiver, self._receiver = self._receiver, None
+        try:
+            if self._planned is not None and receiver is not None and len(self._stream) != len(self._planned):
+                msg = (f"verl_ipc: the sync sent {len(self._stream)} of the {len(self._planned)} planned buckets; "
+                       "restart the engine")
+                self._drop_plan("sync ended early")
+                raise RuntimeError(msg)
+            t0 = time.perf_counter()
+            with nvtx("engine/finish_reload"), _post_load_timing(self.model, self._timing):
+                finish_reload(self.model, self.model_config, self.device)
+            t1 = time.perf_counter()
+            served = receiver.trailer["served"] if receiver is not None else ()
+            with nvtx("engine/address_check"):
+                moved, moved_buffers, moved_buffer_names = check_addresses(self.model, self._addresses, served)
+                if self._derived is not None:
+                    check_derived_addresses(self.model, self._derived)
+            if receiver is None:  # finish_reload ran (the model is consistent again) but nothing was verified
+                raise RuntimeError("verl_ipc: finish without a completed receive; the update is not verified")
+            if receiver is not None:
+                with nvtx("engine/served_check"):
+                    check_no_bucket_alias(self.model, receiver.buffer, served)
+                    pairs, moe = check_served_weights(self.model, served)
+                t2 = time.perf_counter()
+                with nvtx("engine/census"):
+                    census = held_minus_served(self.model, served)
+                self._syncs += 1
+                print(f"GLM5_RECEIVER sync={self._syncs} finish_reload_s={t1 - t0:.2f} served_check_s={t2 - t1:.2f} "
+                      f"served={len(served)} addresses={len(self._addresses)} moved={moved} moved_buffers={moved_buffers} "
+                      f"moved_buffer_names={','.join(moved_buffer_names) or '-'} moe_pairs={pairs} "
+                      f"moe_modules={moe} mega_modules={len(mega_experts(self.model))} "
+                      f"held_minus_served={json.dumps(census, sort_keys=True)}", flush=True)
+                if os.environ.get("VERL_SYNC_TIMING") == "1":
+                    t3 = time.perf_counter()
+                    self._timing.update(finish_reload=t1 - t0, served_check=t2 - t1, census=t3 - t2,
+                                        planned=self._plan is not None,
+                                        window=t3 - getattr(self, "_window_t0", t3))
+                    print(f"GLM5_RECEIVER_TIMING sync={self._syncs} {json.dumps(self._timing, sort_keys=True)}",
+                          flush=True)
+        except Exception as e:
+            if self._plan is not None:
+                self._drop_plan(f"finish failed: {e!r}")
+            self._failed = f"finish failed: {e!r}"
+            if receiver is not None:
+                with contextlib.suppress(Exception):  # keep the update error
+                    receiver.reply({"ok": False, "error": repr(e)[:2000]})
+            if self._capture is not None:
+                self._capture.end(False)
+            raise
+        if self._plan is None:
+            self._recorded = self._stream  # planned from at the next start (a failed or abandoned sync never is)
+        if receiver is not None:
+            with nvtx("engine/reply"):
+                receiver.reply({"ok": True, "error": ""})
+        if self._capture is not None:
+            self._capture.end(True)
+
+    def shutdown(self):
+        self._abandon("the weight transfer engine shut down")
+
+
+def _dist_rank():
+    return torch.distributed.get_rank() if torch.distributed.is_initialized() else None
+
+
+@contextlib.contextmanager
+def _post_load_timing(model, out):
+    """With ``VERL_SYNC_TIMING=1``: host time of every quant method's ``process_weights_after_loading`` during the
+    block, summed by method class into ``out["post_load"]`` (asynchronous GPU work lands in whichever later call
+    waits for it; the block's wall time is the finish_reload total). With ``VERL_SYNC_PROFILE``: each call is an
+    NVTX range named by its method class."""
+    from verl.utils import sync_profile
+
+    timing, profile = os.environ.get("VERL_SYNC_TIMING") == "1", sync_profile.target() is not None
+    if not timing and not profile:
+        yield
+        return
+    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+
+    sums, patched = (out.setdefault("post_load", {}) if timing else {}), []
+    for module in model.modules():
+        qm = getattr(module, "quant_method", None)
+        if isinstance(qm, QuantizeMethodBase) and "process_weights_after_loading" not in qm.__dict__:
+            key, fn = type(qm).__name__, qm.process_weights_after_loading
+
+            def timed(layer, _fn=fn, _key=key):
+                t0 = time.perf_counter()
+                try:
+                    with sync_profile.nvtx(f"post_load/{_key}"):
+                        return _fn(layer)
+                finally:
+                    sums[_key] = sums.get(_key, 0.0) + time.perf_counter() - t0
+
+            qm.process_weights_after_loading = timed
+            patched.append(qm)
+    try:
+        yield
+    finally:
+        for qm in patched:
+            del qm.process_weights_after_loading
+
+
+def count_graph_modes(vllm_config):
+    """Counter of this worker's real model steps by CUDA graph mode (FULL / PIECEWISE / NONE), or None unless
+    ``cudagraph_metrics`` is on: only then does the model runner describe each step."""
+    if not getattr(getattr(vllm_config, "observability_config", None), "cudagraph_metrics", False):
+        return None
+    from vllm.v1.worker.gpu import model_runner
+
+    steps, describe = collections.Counter(), model_runner.make_cudagraph_stats
+
+    def counted(batch_desc, num_tokens):
+        stat = describe(batch_desc, num_tokens)
+        steps[stat.runtime_mode] += 1
+        return stat
+
+    model_runner.make_cudagraph_stats = counted
+    return steps
+
+
+def rollout_path_line(sync, vllm_config, model, steps):
+    """What this worker ran since the previous sync, read from the live process: batch invariance, graphs, MoE."""
+    import vllm.envs as envs
+    from vllm.compilation.counter import compilation_counter
+
+    parallel, cache = vllm_config.parallel_config, vllm_config.cache_config
+    return (f"GLM5_ROLLOUT_PATH sync={sync} rank={parallel.data_parallel_rank} "
+            f"bi={int(bool(envs.VLLM_BATCH_INVARIANT))} eager={int(bool(vllm_config.model_config.enforce_eager))} "
+            f"captured={compilation_counter.num_cudagraph_captured} "
+            + " ".join(f"{m.lower()}={steps[m]}" for m in ("FULL", "PIECEWISE", "NONE"))
+            + f" moe={vllm_config.kernel_config.moe_backend} mega_modules={len(mega_experts(model))} "
+            f"ep={int(bool(parallel.enable_expert_parallel))} dp={parallel.data_parallel_size} "
+            f"kv={cache.cache_dtype}")
+
+
+def mega_experts(model):
+    """name -> MegaMoE experts of every MoE that runs them. vLLM keeps the module outside the module tree, so
+    ``named_parameters`` misses its weights; a MoE shared by several layers is listed once, under its first name."""
+    out = {}
+    for name, module in model.named_modules():
+        mega = getattr(getattr(module, "_glm_loop_ep_mega", None), "mega", None)
+        if mega is not None:
+            out[f"{name}.mega_experts"] = mega
+    return out
+
+
+def _mega_tensors(model, kind):
+    """``named_parameters`` / ``named_buffers`` (``kind``) of every MegaMoE module, under the model's names."""
+    return [(f"{prefix}.{n}", t) for prefix, mega in mega_experts(model).items() for n, t in getattr(mega, kind)()]
+
+
+def _held_tensors(model):
+    """Every parameter and buffer the model reads, the MegaMoE ones included."""
+    return [*model.named_parameters(remove_duplicate=False), *model.named_buffers(remove_duplicate=False),
+            *_mega_tensors(model, "named_parameters"), *_mega_tensors(model, "named_buffers")]
+
+
+def check_no_bucket_alias(model, bucket, served=()):
+    """Raise if a model tensor (parameter, buffer, or a served tensor held as an attribute) still lives in the
+    transfer bucket (a loader kept the received tensor instead of copying it): the sender reuses the bucket."""
+    lo = bucket.untyped_storage().data_ptr()
+    hi = lo + bucket.untyped_storage().nbytes()
+    held = _held_tensors(model)
+    held += [(n, t) for n in served if isinstance(t := _attribute(model, n), torch.Tensor)]
+    alias = [n for n, t in held if t.device == bucket.device and lo <= t.untyped_storage().data_ptr() < hi]
+    if alias:
+        raise RuntimeError(f"model tensors alias the transfer bucket: {alias[:3]}")
+
+
+def _attribute(model, name):
+    obj = model
+    for part in name.split("."):
+        obj = getattr(obj, part, None)
+        if obj is None:
+            return None
+    return obj
+
+
+def check_served_weights(model, served):
+    """Raise unless every served tensor equals the trainer's ``P(payload)`` digest and every Triton MoE quant-config
+    scale equals the parameter it is built from."""
+    from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import DigestBatch
+
+    held = dict(_held_tensors(model))
+    for name in served:
+        if name not in held and isinstance(t := _attribute(model, name), torch.Tensor):
+            held[name] = t  # a weight-derived tensor the model keeps as a plain attribute (e.g. a fused copy)
+    missing = [n for n in served if n not in held]
+    batch = DigestBatch()
+    for n in served:
+        if n in held:
+            batch.add(n, held[n])
+    got = batch.result()
+    diff = [n for n, d in served.items() if n in held and got[n] != d]
+    if missing or diff:
+        raise RuntimeError(
+            f"post-load bytes differ from the trainer's P(payload): missing {missing[:3]}, differ {len(diff)} {diff[:3]}"
+        )
+    stale, pairs, moe = [], 0, 0
+    for name, module in model.named_modules():
+        moe += hasattr(module, "w13_weight_scale_inv")
+        cfg = getattr(getattr(module, "quant_method", None), "moe_quant_config", None)
+        for desc, param in (("_w1", "w13_weight_scale_inv"), ("_w2", "w2_weight_scale_inv")):
+            t = getattr(getattr(cfg, desc, None), "scale", None)
+            if t is not None and hasattr(module, param):
+                pairs += 1
+                if not torch.equal(t, getattr(module, param)):
+                    stale.append(f"{name}.{desc}")
+    if stale:
+        raise RuntimeError(f"MoE quant-config scales differ from their parameters: {stale[:3]}")
+    return pairs, moe
+
+
+_HEAD_WEIGHTS = ("W_UK_T", "W_UV")
+
+
+def tensor_addresses(model):
+    """name -> (strict, data_ptr, stride, storage offset). Strict (captured graphs read them as weights): every
+    parameter (the MegaMoE experts' included), the attribute-held MLA head weights and the Triton-MoE quant-config
+    scales. Buffers are recorded non-strict."""
+    out = {}
+    for n, t in [*model.named_parameters(remove_duplicate=False), *_mega_tensors(model, "named_parameters")]:
+        out[n] = (True, t)
+    for n, t in [*model.named_buffers(remove_duplicate=False), *_mega_tensors(model, "named_buffers")]:
+        out.setdefault(n, (False, t))
+    for name, module in model.named_modules(remove_duplicate=False):
+        prefix = f"{name}." if name else ""
+        for attr in _HEAD_WEIGHTS:
+            if isinstance(t := getattr(module, attr, None), torch.Tensor):
+                out[prefix + attr] = (True, t)
+        cfg = getattr(getattr(module, "quant_method", None), "moe_quant_config", None)
+        for desc in ("_w1", "_w2"):
+            if isinstance(t := getattr(getattr(cfg, desc, None), "scale", None), torch.Tensor):
+                out[f"{prefix}moe_quant_config.{desc}.scale"] = (True, t)
+    return {n: (strict, t.data_ptr(), tuple(t.stride()), t.storage_offset()) for n, (strict, t) in out.items()}
+
+
+def check_addresses(model, before, served=()):
+    """Raise if a strict tensor (strict before or after, or a served name) changed address, stride or offset,
+    appeared or disappeared; return the counts of moved strict and non-strict entries and the first moved non-strict
+    names."""
+    now = tensor_addresses(model)
+    moved = sorted(n for n in before.keys() | now.keys() if before.get(n) != now.get(n))
+    strict = [n for n in moved if n in served or any(x is not None and x[0] for x in (before.get(n), now.get(n)))]
+    if strict:
+        raise RuntimeError(f"{len(strict)} model tensors changed address after the weight update: {strict[:3]}")
+    other = [n for n in moved if n not in strict]
+    return len(strict), len(other), other[:5]
+
+
+_DERIVED_SKIP = (type, str, bytes, int, float, bool, complex, torch.device, torch.dtype, torch.nn.Module,
+                 types.FunctionType, types.MethodType, types.BuiltinFunctionType, types.ModuleType, functools.partial)
+
+
+def _derived_check_enabled() -> bool:
+    return os.environ.get("VERL_DERIVED_ADDRESS_CHECK", "1") == "1"
+
+
+def derived_addresses(model, depth=3):
+    """name -> (data_ptr, stride, storage offset) of every tensor on the model's device type that a module holds
+    outside its parameters and buffers: plain attributes, and tensors inside the plain objects, dicts, lists and
+    tuples it holds (``depth`` levels). These are the weight-derived tensors post-load processing builds and captured
+    CUDA graphs read without the model registering them (e.g. the head-MMA FP8 weights and scales a GLM Loop
+    ``kv_b_proj`` caches in ``__dict__``). Taken at the start of every update and compared at its finish: no forward
+    runs in between, so only post-load processing can move them."""
+    dev = next((p.device.type for p in model.parameters()), "cpu")
+    out, seen = {}, set()
+
+    def visit(name, obj, left):
+        if isinstance(obj, torch.Tensor):
+            if obj.device.type == dev and id(obj) not in seen:
+                seen.add(id(obj))
+                out[name] = (obj.data_ptr(), tuple(obj.stride()), obj.storage_offset())
+            return
+        if left == 0 or obj is None or isinstance(obj, _DERIVED_SKIP) or id(obj) in seen:
+            return
+        seen.add(id(obj))
+        if isinstance(obj, Mapping):
+            items = obj.items()
+        elif isinstance(obj, (list, tuple)):
+            items = enumerate(obj)
+        elif hasattr(obj, "__dict__"):
+            items = vars(obj).items()
+        else:
+            return
+        for k, v in list(items):
+            visit(f"{name}.{k}", v, left - 1)
+
+    for mname, module in model.named_modules(remove_duplicate=False):
+        prefix = f"{mname}." if mname else ""
+        for k, v in vars(module).items():
+            if k in ("_parameters", "_buffers", "_modules") or k.endswith("_hooks") or k.endswith("_pre_hooks"):
+                continue
+            visit(prefix + k, v, depth)
+    return out
+
+
+def check_derived_addresses(model, before):
+    """Raise if a tensor of ``derived_addresses`` taken at the start of the update changed address, stride or offset,
+    or is gone: a captured graph still reads the old storage. New ones are allowed (built on first use)."""
+    now = derived_addresses(model)
+    bad = sorted(n for n, a in before.items() if now.get(n) != a)
+    if bad:
+        raise RuntimeError(f"{len(bad)} weight-derived tensors changed address or vanished in the weight update "
+                           f"(captured graphs read the old storage): {bad[:3]}")
+    return len(now)
+
+
+def held_minus_served(model, served):
+    """Count by class the engine tensors the trainer's ``P(payload)`` digests do not cover."""
+    held = {n for n, _ in _held_tensors(model)}
+    for name, module in model.named_modules(remove_duplicate=False):
+        for attr in _HEAD_WEIGHTS:
+            if isinstance(getattr(module, attr, None), torch.Tensor):
+                held.add(f"{name}.{attr}" if name else attr)
+    classes = (("vision", re.compile(r"(^|\.)visual\.")), ("rotary", re.compile(r"rotary_emb|cos_sin")),
+               ("head_weight", re.compile(r"\.(W_UK_T|W_UV)$")), ("expert_map", re.compile(r"expert_map|expert_mask")))
+    out = {}
+    for n in sorted(held - set(served)):
+        kind = next((k for k, rx in classes if rx.search(n)), "other")
+        out[kind] = out.get(kind, 0) + 1
+        if kind == "other" and out[kind] <= 20:
+            out.setdefault("other_names", []).append(n)
+    return out
+
+
+if WeightTransferEngine is not None:
+    with contextlib.suppress(ValueError):  # registered once per process
+        WeightTransferEngineFactory.register_engine("verl_ipc", VerlIPCWeightTransferEngine)

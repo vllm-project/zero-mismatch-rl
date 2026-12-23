@@ -33,12 +33,47 @@ block-FP8 layer:
 import inspect
 import logging
 import math
+import os
 from unittest.mock import patch
 
 import torch
 from packaging import version
 
 logger = logging.getLogger(__name__)
+
+
+# H2a switch (design 2b): VERL_SYNC_FIX_H2A="<first>-<last>" turns it on for those weight syncs only (the receiver
+# latches it per sync through set_weight_sync_index; before the first sync -- cold load -- the index is -1); unset: on.
+_H2A_ENV = "VERL_SYNC_FIX_H2A"
+_base_param_attrs: frozenset[str] | None = None
+
+
+def _h2a_enabled(sync: int) -> bool:
+    spec = os.environ.get(_H2A_ENV)
+    if not spec:
+        return True
+    first, _, last = spec.partition("-")
+    return int(first) <= sync <= int(last or first)
+
+
+_h2a_on = _h2a_enabled(-1)  # the cold load, before the first weight sync
+
+
+def set_weight_sync_index(sync: int) -> bool:
+    """Latch the H2a switch for weight sync ``sync``; returns it."""
+    global _h2a_on
+    _h2a_on = _h2a_enabled(sync)
+    return _h2a_on
+
+
+def _base_attrs():
+    """``dir(torch.nn.Parameter)``: a frozenset built once (H2a on), else a list rebuilt per call as before."""
+    global _base_param_attrs
+    if not _h2a_on:
+        return dir(torch.nn.Parameter)
+    if _base_param_attrs is None:
+        _base_param_attrs = frozenset(dir(torch.nn.Parameter))
+    return _base_param_attrs
 
 
 def _iter_transferable_param_attrs(src_param):
@@ -57,7 +92,7 @@ def _iter_transferable_param_attrs(src_param):
     damage its ``self`` is usually a temporary from several rebuilds back.
     ``weight_loader`` is bound to the layer, so it survives.
     """
-    base_param_attrs = dir(torch.nn.Parameter)
+    base_param_attrs = _base_attrs()
     for attr in dir(src_param):
         if attr in base_param_attrs or attr.startswith("__"):
             continue
@@ -81,11 +116,14 @@ def _copy_param_subclass_attrs(dst_param, src_param):
     if src_param is None:
         return
 
-    for attr, value in _iter_transferable_param_attrs(src_param):
-        try:
-            setattr(dst_param, attr, value)
-        except AttributeError:
-            pass
+    # A parameter copied onto itself: every setattr below would write back the value it reads (H2a skips the loop;
+    # the subclass_type normalization after it still runs, as the old self-copy did).
+    if not (_h2a_on and dst_param is src_param):
+        for attr, value in _iter_transferable_param_attrs(src_param):
+            try:
+                setattr(dst_param, attr, value)
+            except AttributeError:
+                pass
 
     subclass_type = getattr(src_param, "subclass_type", type(src_param))
     if subclass_type is not torch.nn.Parameter:

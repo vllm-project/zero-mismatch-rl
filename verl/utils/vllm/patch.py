@@ -124,6 +124,8 @@ def patch_vllm_moe_model_weight_loader(model):
     # will update the 'if statement' with 'isinstance' when verl commonly use VLLM version >= 0.11.0
     if type(inner_model).__name__ in ("Qwen3MoeLLMForCausalLM", "Qwen3_5MoeForCausalLM"):
         inner_model = inner_model.model  # Reassign inner_model in Qwen3-vl
+    if not hasattr(inner_model, "layers") and hasattr(getattr(inner_model, "model", None), "layers"):
+        inner_model = inner_model.model  # e.g. GLM Loop: language_model.model.layers
 
     for layer_idx, layer in enumerate(inner_model.layers):
         mlp_attr = MLP_ATTR_MAPPING.get(original_model_type, DEFAULT_MLP_ATTR)

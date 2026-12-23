@@ -40,6 +40,7 @@ from verl.single_controller.ray.base import create_colocated_worker_cls
 from verl.trainer.config import AlgoConfig
 from verl.trainer.distillation.losses import is_distillation_enabled
 from verl.trainer.ppo import core_algos
+from verl.utils.debug import glm5_dump
 from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
 from verl.trainer.ppo.metric_utils import (
     compute_data_metrics,
@@ -980,6 +981,47 @@ class RayPPOTrainer:
         # sleep all replicas to load checkpoint
         self.checkpoint_manager.sleep_replicas()
 
+    def _gsm8k_probe(self, when: str):
+        """Acceptance probe (off unless VERL_GSM8K_PROBE_CMD is set): GSM8K on every rollout replica's HTTP server
+        right after a weight sync, when colocated rollout is awake with the just-synced weights.
+
+        VERL_GSM8K_PROBE_AT lists "<when>:<repeats>" pairs, e.g. "init:2,4:1" = twice after the initial sync and
+        once after step 4's sync. Each run calls ``<cmd> --server <ip:port> --out <dir>/gsm8k-<when>-r<k>.json``
+        (one replica: suffix "", more: "-p<i>"). A failing probe (non-zero exit, or the command cannot run) does
+        not stop training: it prints GSM8K_PROBE_FAILED and writes <out>/gsm8k-<tag>.FAILED with the reason, so the
+        GSM8K verdict fails on its own while the run's other measurements complete.
+        """
+        cmd = os.environ.get("VERL_GSM8K_PROBE_CMD")
+        if not cmd:
+            return
+        import shlex
+        import subprocess
+
+        at = dict(x.split(":") for x in os.environ.get("VERL_GSM8K_PROBE_AT", "").split(",") if x)
+        repeats = int(at.get(when, 0))
+        if repeats == 0:
+            return
+        out = os.environ["VERL_GSM8K_PROBE_OUT"]
+        os.makedirs(out, exist_ok=True)
+        replicas = self.llm_server_manager.get_replicas()
+        for i, replica in enumerate(replicas):
+            for k in range(repeats):
+                tag = f"{when}-r{k}" + (f"-p{i}" if len(replicas) > 1 else "")
+                print(f"GSM8K_PROBE start {tag} server={replica.server_address}", flush=True)
+                try:
+                    rc = subprocess.run(
+                        shlex.split(cmd)
+                        + ["--server", replica.server_address, "--out", f"{out}/gsm8k-{tag}.json", "--label", tag],
+                        check=False,
+                    ).returncode
+                    reason = f"exit {rc}" if rc else None
+                except Exception as e:  # the probe must not stop training
+                    reason = f"{type(e).__name__}: {e}"
+                if reason is not None:
+                    print(f"GSM8K_PROBE_FAILED {tag} {reason}", flush=True)
+                    with open(f"{out}/gsm8k-{tag}.FAILED", "w") as f:
+                        f.write(reason + "\n")
+
     def _save_checkpoint(self):
         from verl.utils.fs import local_mkdir_safe
 
@@ -1428,6 +1470,7 @@ class RayPPOTrainer:
         # load checkpoint and update weights before doing anything
         self._load_checkpoint()
         self.checkpoint_manager.update_weights(self.global_steps)
+        self._gsm8k_probe("init")
 
         current_epoch = self.global_steps // len(self.train_dataloader)
 
@@ -1510,7 +1553,16 @@ class RayPPOTrainer:
                     with marked_timer("gen", timing_raw, color="red"):
                         if curr_step_profile:
                             self.llm_server_manager.start_profile()
-                        combined_gen_output = self.async_rollout_manager.generate_sequences(combined_gen_batch)
+                        gen_step = self.global_steps == int(os.environ.get("GLM5_GEN_STEP", "1"))
+                        replay = os.environ.get("GLM5_REPLAY_GEN") if gen_step else None
+                        if replay:
+                            combined_gen_output = glm5_dump.load_gen(replay, batch)
+                        else:
+                            combined_gen_output = self.async_rollout_manager.generate_sequences(combined_gen_batch)
+                        if os.environ.get("GLM5_SAVE_GEN") and gen_step and not replay:
+                            glm5_dump.save_gen(os.environ["GLM5_SAVE_GEN"], combined_gen_output, batch)
+                        if glm5_dump.enabled() and not replay:
+                            glm5_dump.after_generate(self)
                         self.checkpoint_manager.sleep_replicas()
                         if curr_step_profile:
                             self.llm_server_manager.stop_profile()
@@ -1608,6 +1660,8 @@ class RayPPOTrainer:
                                     "it should not be set when using R2 mode."
                                 )
                             batch = batch.union(old_log_prob)
+                            if glm5_dump.enabled():
+                                glm5_dump.after_old_log_prob(self, batch)
                             if "rollout_log_probs" in batch.batch.keys():
                                 # TODO: we may want to add diff of probs too.
                                 from verl.utils.debug.metrics import calculate_debug_metrics
@@ -1714,6 +1768,7 @@ class RayPPOTrainer:
                         # update weights from trainer to rollout
                         with marked_timer("update_weights", timing_raw, color="red"):
                             self.checkpoint_manager.update_weights(self.global_steps)
+                        self._gsm8k_probe(str(self.global_steps))
 
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)

@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import functools
+import json
 import logging
 import os
+import re
+import time
 from contextlib import nullcontext
 from copy import deepcopy
 from functools import partial
@@ -27,6 +30,7 @@ from omegaconf import DictConfig, open_dict
 from tensordict import NonTensorData, TensorDict
 from torch.distributed.device_mesh import init_device_mesh
 
+from verl.utils.debug import glm5_dump
 from verl.checkpoint_engine import CheckpointEngineRegistry
 from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
@@ -640,6 +644,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 )
             else:
                 self.loss_fn = partial(ppo_loss, config=actor_config)
+            if glm5_dump.enabled():
+                self.loss_fn = glm5_dump.CaptureLoss(self.loss_fn)
             self.actor = self.actor_worker_cls(config=actor_training_config)
             self.actor.reset()
             self.actor.set_loss_fn(self.loss_fn)
@@ -717,14 +723,144 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):
         assert "actor" in self.role, "load_checkpoint only support actor role"
         self.actor.load_checkpoint(local_path, hdfs_path, del_local_after_load)
+        if getattr(self.actor.engine, "checkpoint_format", False):
+            self._resume_record_path = self._full_weight_record_path(local_path)
+            with open(self._resume_record_path) as f:
+                self._resume_record = json.load(f)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
         assert "actor" in self.role, "save_checkpoint only support actor role"
         self.actor.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
+        if getattr(self.actor.engine, "checkpoint_format", False):
+            # The resume record (design §1.4): base identity and version now, the payload ID of these masters at the
+            # sync that follows the save.
+            record = {"base": self.actor.engine.base_identity(), "version": global_step}
+            self._pending_record = (self._full_weight_record_path(local_path), record)
+            self._write_record(*self._pending_record)
+
+    @staticmethod
+    def _full_weight_record_path(local_path):
+        import torch.distributed as dist
+
+        return os.path.join(local_path, f"full_weight_rank{dist.get_rank()}.json")
+
+    @staticmethod
+    def _write_record(path, record):
+        with open(path + ".tmp", "w") as f:
+            json.dump(record, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(path + ".tmp", path)
+
+    def _check_resume_record(self, global_steps, payload):
+        """After this rank's sync passed: a resumed run must have rebuilt exactly the saved payload. A record without
+        ``payload`` was saved but the sync after the save never passed on every rank; it is matched on base and
+        version, and returned to be bound (``_commit_record``) after the all-rank verdict."""
+        resume = getattr(self, "_resume_record", None)
+        if resume is None:
+            return None
+        got = {"base": self.actor.engine.base_identity(), "version": global_steps, "payload": payload}
+        want = resume if "payload" in resume else {**resume, "payload": payload}
+        if want != got:
+            raise RuntimeError(f"resume record {resume} does not match the first sync after resume {got}")
+        if "payload" in resume:
+            return None
+        print(f"GLM5_RESUME_RECORD unbound version={global_steps} payload={payload}", flush=True)
+        return self._resume_record_path, {k: v for k, v in resume.items() if k != "payload"}
+
+    def _commit_record(self, global_steps, payload, rebind=None):
+        """After every rank's sync passed (a bound payload means: loaded and verified on every rank): bind the
+        payload ID to the save that preceded this sync, and to a resumed record that had none."""
+        self._resume_record = None
+        pending = getattr(self, "_pending_record", None)
+        self._pending_record = None
+        for item in (rebind, pending):
+            if item is None:
+                continue
+            path, record = item
+            if record["version"] != global_steps:
+                raise RuntimeError(f"sync after the save of step {record['version']} is step {global_steps}")
+            self._write_record(path, {**record, "payload": payload})
+
+    async def _update_full_weight(self, per_tensor_param, global_steps):
+        """Full-weight sync. This rank's receiver checks its own load (received bytes == sent, post-load bytes ==
+        the trainer's ``P(payload)``) and answers this rank's sender. Then every rank learns every outcome and
+        compares the replicated non-expert bytes across ranks; the version is committed only when all passed. A
+        failed sync leaves mixed bytes under level 2: every rank raises and the job restarts from its checkpoint."""
+        import hashlib
+
+        import torch.distributed as dist
+
+        from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import DigestBatch
+
+        served = {}
+        timing = {}
+
+        def served_digests():
+            t0 = time.perf_counter()
+            batch = DigestBatch()
+            for name, t in self.actor.engine.served_digests(lambda t: t).items():
+                batch.add(name, t)
+            served.update(batch.result())
+            timing["served_digest_s"] = time.perf_counter() - t0
+            return served
+
+        err, payload, rebind = None, None, None
+        t_sync = time.perf_counter()
+        try:
+            payload = await self.rollout.update_weights(
+                per_tensor_param, global_steps=global_steps, checkpoint_format=True, served=served_digests
+            )
+            timing["sync_s"] = time.perf_counter() - t_sync
+            rebind = self._check_resume_record(global_steps, payload)
+            if glm5_dump.enabled():
+                glm5_dump.moved_weights(served, global_steps, dist.get_rank())
+                glm5_dump.moved_expert_bytes(self.actor.engine.module.weights.mega_experts(), global_steps, dist.get_rank())
+        except Exception as e:
+            logger.exception("full-weight update failed on rank %d", dist.get_rank())
+            err = e
+        # this rank's own experts; MegaMoE's fused shared expert (shared_*) is replicated and stays in the fold
+        experts = re.compile(r"\.mlp\.(experts\.|mega_experts\.w(13|2)_)")
+        fold = hashlib.sha256("".join(f"{n}:{d};" for n, d in sorted(served.items()) if not experts.search(n)).encode())
+        f0, f1 = (int.from_bytes(fold.digest()[i : i + 7], "little") for i in (0, 7))
+        t = torch.tensor([0 if err else 1, f0, f1, -f0, -f1], dtype=torch.int64, device=get_device_name())
+        dist.all_reduce(t, op=dist.ReduceOp.MIN)
+        ok, same = bool(t[0]), bool(t[1] == -t[3] and t[2] == -t[4])
+        print(f"GLM5_LOAD_PROOF step={global_steps} rank={dist.get_rank()} payload={payload} served={len(served)} "
+              f"nonexpert={fold.hexdigest()[:16]} rank_ok={err is None} all_ok={ok} nonexpert_equal={same} "
+              f"sync_s={timing.get('sync_s', -1):.2f} served_digest_s={timing.get('served_digest_s', -1):.2f}",
+              flush=True)
+        if not ok or not same:
+            raise RuntimeError("full-weight update failed or the replicated bytes differ across ranks; restart "
+                               "the engines from the checkpoint") from err
+        self._commit_record(global_steps, payload, rebind)
+        await self.rollout.commit_version(global_steps)
+        glm5_dump.set_version(global_steps)
+        print(f"GLM5_VERSION_COMMIT step={global_steps} rank={dist.get_rank()}", flush=True)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     async def update_weights(self, global_steps: int = None, mode: str = "auto"):
+        """``_update_weights`` inside this worker's ``VERL_SYNC_PROFILE`` capture (verl.utils.sync_profile): the
+        capture of sync k starts here, after the optimizer step that precedes export k, and stops when the update
+        has returned (or failed: the trace is then invalid)."""
+        from verl.utils import sync_profile
+
+        n = self.__dict__.get("_sync_profile_n", 0)
+        self._sync_profile_n = n + 1
+        capture = self.__dict__.get("_sync_profile_capture")
+        if capture is None:
+            capture = self._sync_profile_capture = sync_profile.Capture("trainer", torch.distributed.get_rank())
+        capture.begin(n)
+        ok = False
+        try:
+            out = await self._update_weights(global_steps=global_steps, mode=mode)
+            ok = True
+            return out
+        finally:
+            capture.end(ok)
+
+    async def _update_weights(self, global_steps: int = None, mode: str = "auto"):
         """Update weights from trainer to rollout.
 
         1. For sync training with colocated trainer and rollout, update rollout directly from model engine.
@@ -764,8 +900,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             metrics = await self.checkpoint_engine.send_weights(per_tensor_param, global_steps=global_steps)
             return metrics or {}
 
+        from verl.utils.sync_profile import nvtx
+
         set_expandable_segments(False)
-        aggressive_empty_cache(force_sync=True)
+        with nvtx("trainer/empty_cache_before"):
+            aggressive_empty_cache(force_sync=True)
         log_gpu_memory_usage("Before resume weights", logger=logger)
 
         # 1. resume rollout memory (weights were released during sleep)
@@ -778,13 +917,17 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             # vLLM: level-1 sleep still unmaps weights → must resume.
             resume_weights = self.config.rollout.free_cache_engine
         if resume_weights:
-            await self.rollout.resume(tags=["weights"])
+            with nvtx("trainer/resume_weights"):
+                await self.rollout.resume(tags=["weights"])
         log_gpu_memory_usage("After resume weights", logger=logger)
 
         # 2. determine if we need a base weight sync (adapter path only)
         per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
             layered_summon=self.layered_summon, base_sync_done=True
         )
+        checkpoint_format = getattr(self.actor.engine, "checkpoint_format", False)
+        if glm5_dump.enabled() and not checkpoint_format:
+            per_tensor_param = glm5_dump.hashed_weights(per_tensor_param, self.actor.engine, global_steps)
 
         do_lora_base_sync = False
         if not self.peft_merge and peft_config is not None:
@@ -800,20 +943,26 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 per_tensor_param_base, peft_config=_base_peft_config, base_sync_done=False, global_steps=global_steps
             )
 
-        await self.rollout.update_weights(
-            per_tensor_param, peft_config=peft_config, base_sync_done=True, global_steps=global_steps
-        )
+        with nvtx("trainer/export_and_send"):
+            if not checkpoint_format:
+                await self.rollout.update_weights(
+                    per_tensor_param, peft_config=peft_config, base_sync_done=True, global_steps=global_steps
+                )
+            else:
+                await self._update_full_weight(per_tensor_param, global_steps)
 
         log_gpu_memory_usage("After update_weights", logger=logger)
 
         # 3. offload model to cpu
-        if self.actor.engine.is_param_offload_enabled:
-            self.actor.engine.to("cpu", model=True, optimizer=False, grad=False)
-        aggressive_empty_cache(force_sync=True)
+        with nvtx("trainer/offload_empty_cache"):
+            if self.actor.engine.is_param_offload_enabled:
+                self.actor.engine.to("cpu", model=True, optimizer=False, grad=False)
+            aggressive_empty_cache(force_sync=True)
 
         # 4. resume kv_cache
         if self.config.rollout.free_cache_engine:
-            await self.rollout.resume(tags=["kv_cache"])
+            with nvtx("trainer/resume_kv_cache"):
+                await self.rollout.resume(tags=["kv_cache"])
         log_gpu_memory_usage("After resume kv_cache", logger=logger)
 
         self.base_sync_done = True
