@@ -226,6 +226,9 @@ def _module_refusal(model: torch.nn.Module) -> str | None:
     )
 
     for name, module in model.named_modules():
+        # its runtime weights live outside the module tree
+        if reason := getattr(module, "direct_reload_blocker", None):
+            return f"{reason} ({name})"
         method = getattr(module, "quant_method", None)
         # wrappers (input Hadamard) hold the real method as `quant_method`
         while isinstance(

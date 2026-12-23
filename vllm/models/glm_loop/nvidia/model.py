@@ -209,8 +209,9 @@ class GlmLoopDecoderLayer(DeepseekV32DecoderLayer):
             )
             self.mlp_output_reduced = not moe_config.skip_final_all_reduce
             if envs.VLLM_BATCH_INVARIANT:
-                # These pick their kernels by the step's token count.
-                pass
+                # The other paths pick their kernels by the step's token count.
+                assert ep_mega_moe_enabled(vllm_config)
+                install_ep_mega_moe(self.mlp, vllm_config, f"{prefix}.mlp")
             elif moe_config.skip_final_all_reduce:
                 install_mega_moe(self.mlp)
                 if specialized_decode_config(vllm_config) is not None:

@@ -53,7 +53,8 @@ MEGA_MOE_BACKEND = "deep_gemm_mega_moe"
 def ep_mega_moe_enabled(vllm_config: VllmConfig) -> bool:
     """Whether the routed experts run on MegaMoE: requested with
     `--moe-backend deep_gemm_mega_moe`, or by default on a DP + EP instance
-    that can run it."""
+    that can run it. Under VLLM_BATCH_INVARIANT it is the only expert path (the
+    trainer runs it too), so whatever rules it out raises."""
     extra = vllm_config.additional_config
     if isinstance(extra, dict) and "prefill_backend" in extra:
         raise ValueError(
@@ -62,6 +63,11 @@ def ep_mega_moe_enabled(vllm_config: VllmConfig) -> bool:
         )
     backend = vllm_config.kernel_config.moe_backend
     if backend not in ("auto", MEGA_MOE_BACKEND):
+        if envs.VLLM_BATCH_INVARIANT:
+            raise ValueError(
+                "GLM Loop under VLLM_BATCH_INVARIANT needs --moe-backend "
+                f"{MEGA_MOE_BACKEND}, got {backend}."
+            )
         return False
     parallel = vllm_config.parallel_config
     missing = [
@@ -77,14 +83,13 @@ def ep_mega_moe_enabled(vllm_config: VllmConfig) -> bool:
                 )
                 and parallel.tensor_parallel_size == 1
             ),
-            "VLLM_BATCH_INVARIANT unset": not envs.VLLM_BATCH_INVARIANT,
             "1x32 block-FP8 or compressed-tensors NVFP4 expert weights": (
                 vllm_config.model_config.quantization not in ("mxfp8", "modelopt_mxfp8")
             ),
         }.items()
         if not ok
     ]
-    if backend == "auto":
+    if backend == "auto" and not envs.VLLM_BATCH_INVARIANT:
         return not missing
     if missing:
         raise ValueError(
@@ -129,15 +134,18 @@ class _SharedFusedMegaExperts(DeepGemmMegaMoEExperts):
 
 
 def _exponents(scale: torch.Tensor) -> torch.Tensor:
-    """E8M0 bytes of UE8M0 scales, stored as E8M0 or as power-of-two FP32."""
-    if scale.dtype == torch.float8_e8m0fnu:
+    """E8M0 bytes of UE8M0 scales, stored as E8M0, as those bytes or as
+    power-of-two FP32."""
+    if scale.dtype in (torch.float8_e8m0fnu, torch.uint8):
         return scale.view(torch.uint8)
     return (scale.contiguous().view(torch.int32) >> 23).to(torch.uint8)
 
 
 class _MegaExperts:
     """Builds the MegaMoE experts from the loaded MXFP8 or NVFP4 weights of
-    one stock `FusedMoE` layer, replacing them."""
+    one stock `FusedMoE` layer, replacing them. A weight update (layerwise
+    reload) loads the stock layers again and refills the MXFP8 experts in
+    place, the shared and the routed ones in either order."""
 
     def __init__(self, moe: DeepseekV2MoE, vllm_config: VllmConfig, prefix: str):
         self.moe = moe
@@ -148,22 +156,42 @@ class _MegaExperts:
         self.shared: dict[str, tuple[nn.Module, torch.Tensor, torch.Tensor]] = {}
         self.fuse_shared = False
 
+    def named_parameters(self) -> list[tuple[str, nn.Parameter]]:
+        """The fused weights, which every weight update rewrites in full."""
+        if self.mega is None:
+            return []
+        return [(f"mega_experts.{n}", p) for n, p in self.mega.named_parameters()]
+
     def stash_shared(self, shared: nn.Module) -> None:
         """Keep the shared MLP's MXFP8 weights for the fused launch instead of
         preparing them for its own GEMMs (the shared MLP's linears are
-        processed before the routed experts)."""
+        processed before the routed experts). On an update they go straight
+        into the fused copy."""
         self.fuse_shared = True
         for role, linear in (("l1", shared.gate_up_proj), ("l2", shared.down_proj)):
 
             def keep(layer: nn.Module, role: str = role) -> None:
                 w, s = layer.weight.data, layer.weight_scale_inv.data
                 self.shared[role] = (layer, w, s)
+                if self.mega is not None:
+                    self._load_shared(self.mega)
 
             linear.quant_method.process_weights_after_loading = keep
 
     def _new_mega(
         self, layer: nn.Module, num_local: int, hidden: int, inter: int, fmt, device
     ) -> DeepGemmMegaMoEExperts:
+        if self.mega is not None:
+            if (
+                fmt is not MEGA_MOE_MXFP8
+                or self.vllm_config.parallel_config.enable_eplb
+            ):
+                raise NotImplementedError(
+                    f"{self.prefix}: weight updates of MegaMoE experts need MXFP8 "
+                    "weights and no EPLB"
+                )
+            # Captured CUDA graphs read these buffers: refill, never replace.
+            return self.mega
         ep = get_ep_group()
         fused = self.moe.shared_experts if self.fuse_shared else None
         assert fused is None or len(self.shared) == 2, "shared MLP not loaded yet"
@@ -268,20 +296,16 @@ class _MegaExperts:
         self.mega = mega
 
     def _load_shared(self, mega: DeepGemmMegaMoEExperts) -> None:
-        (l1, w13, s13), (l2, w2, s2) = self.shared["l1"], self.shared["l2"]
-        e13, e2 = _exponents(s13), _exponents(s2)
-        inter, bi = w2.shape[-1], e13.shape[0] // 2
-        for shard, rows, srows in (
-            ("w1", slice(0, inter), slice(0, bi)),
-            ("w3", slice(inter, 2 * inter), slice(bi, 2 * bi)),
-        ):
-            mega._load_weight(mega.shared_l1_weight.data, w13[rows], shard, False)
-            mega._load_weight(mega.shared_l1_weight_scale.data, e13[srows], shard, True)
-        mega._load_weight(mega.shared_l2_weight.data, w2, "w2", False)
-        mega._load_weight(mega.shared_l2_weight_scale.data, e2, "w2", True)
-        for linear in (l1, l2):
-            linear.weight.data = torch.empty(0, device=w2.device)
-            linear.weight_scale_inv.data = torch.empty(0, device=w2.device)
+        for role, (linear, w, s) in self.shared.items():
+            weight = getattr(mega, f"shared_{role}_weight").data
+            scale = getattr(mega, f"shared_{role}_weight_scale").data
+            shards = ("w1", "w3") if role == "l1" else ("w2",)
+            parts = zip(shards, w.chunk(len(shards)), _exponents(s).chunk(len(shards)))
+            for shard, codes, exponents in parts:
+                mega._load_weight(weight, codes, shard, False)
+                mega._load_weight(scale, exponents, shard, True)
+            linear.weight.data = torch.empty(0, device=w.device)
+            linear.weight_scale_inv.data = torch.empty(0, device=w.device)
         self.shared.clear()
 
     # EPLB reaches the experts through ``moe_layers`` before they are built.
@@ -309,6 +333,11 @@ def install_ep_mega_moe(
     logger.info_once("GLM Loop: routed experts run on DeepGEMM MegaMoE.")
     holder = _MegaExperts(moe, vllm_config, prefix)
     routed = moe.experts.routed_experts
+    if envs.VLLM_BATCH_INVARIANT and hasattr(routed, "w13_weight_packed"):
+        raise ValueError(
+            "GLM Loop under VLLM_BATCH_INVARIANT needs MXFP8 experts: the NVFP4 "
+            "MegaMoE kernel has not been checked for batch invariance."
+        )
     method = cast(Any, routed.quant_method)
     method.process_weights_after_loading = holder.build
     # The stock experts are never built, so nothing (e.g. the DeepGEMM warmup)
@@ -346,3 +375,5 @@ def install_ep_mega_moe(
 
     cast(Any, moe).forward = forward
     moe._glm_loop_ep_mega = holder
+    moe.direct_reload_blocker = "MegaMoE experts"
+    moe.detached_parameters = holder.named_parameters

@@ -8,6 +8,8 @@ they captured. Every tensor PWAL derives from the weights must therefore be
 rewritten in place, never replaced.
 """
 
+import types
+
 import pytest
 import torch
 import torch.nn as nn
@@ -440,3 +442,140 @@ def test_direct_reload_lifecycle(monkeypatch):
     assert plan.scale.data_ptr() == scale_ptr
     assert torch.equal(plan.scale, block_scales(linear.weight_scale_inv, K, K))
     del held
+
+
+class _KernelBuffers(nn.Module):
+    """The MXFP8 buffers of a `DeepGemmMegaMoEExperts` with a fused shared MLP,
+    filled by its own layout code."""
+
+    def __init__(self, config, **kwargs):
+        from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+            DeepGemmMegaMoEExperts,
+        )
+
+        super().__init__()
+        self._load_weight = types.MethodType(DeepGemmMegaMoEExperts._load_weight, self)
+        self._pack_scale = DeepGemmMegaMoEExperts._pack_scale
+        self._kernel_layout_shard = DeepGemmMegaMoEExperts._kernel_layout_shard
+        experts = (kwargs["num_local_experts"],)
+        hidden, inter = kwargs["hidden_size"], kwargs["intermediate_size"]
+        for name, lead, rows, cols in (
+            ("w13_weight", experts, 2 * inter, hidden),
+            ("w2_weight", experts, hidden, inter),
+            ("shared_l1_weight", (), 2 * inter, hidden),
+            ("shared_l2_weight", (), hidden, inter),
+        ):
+            for suffix, shape, dtype in (
+                ("", (*lead, cols, rows), torch.float8_e4m3fn),
+                ("_scale", (*lead, cols // 128, rows), torch.int32),
+            ):
+                data = torch.zeros(shape, dtype=dtype).transpose(-1, -2)
+                data = data.contiguous() if not suffix else data
+                setattr(self, name + suffix, nn.Parameter(data, requires_grad=False))
+
+
+def _mega_layers(seed: int, scale_dtype: torch.dtype):
+    """Loaded stock layers (routed experts, shared gate_up, shared down)."""
+    gen = torch.Generator().manual_seed(seed)
+    experts, hidden, inter = 2, 256, 128
+
+    def fill(layer, name, *shape):
+        codes = torch.randn(*shape, generator=gen).to(torch.float8_e4m3fn)
+        exp = torch.randint(100, 130, (*shape[:-1], shape[-1] // 32), generator=gen)
+        if scale_dtype == torch.float32:
+            scale = (exp.to(torch.int32) << 23).view(torch.float32)
+        else:
+            scale = exp.to(torch.uint8).view(scale_dtype)
+        for suffix, data in (("", codes), ("_scale_inv", scale)):
+            setattr(layer, name + suffix, nn.Parameter(data, requires_grad=False))
+
+    routed, gate_up, down = (types.SimpleNamespace() for _ in range(3))
+    fill(routed, "w13_weight", experts, 2 * inter, hidden)
+    fill(routed, "w2_weight", experts, hidden, inter)
+    routed.top_k = 1
+    fill(gate_up, "weight", 2 * inter, hidden)
+    fill(down, "weight", hidden, inter)
+    return routed, gate_up, down
+
+
+def _mega_holder(monkeypatch):
+    from vllm.models.glm_loop.nvidia import ep_mega_moe
+
+    monkeypatch.setattr(ep_mega_moe, "_SharedFusedMegaExperts", _KernelBuffers)
+    monkeypatch.setattr(
+        ep_mega_moe,
+        "get_ep_group",
+        lambda: types.SimpleNamespace(world_size=1, rank_in_group=0),
+    )
+    shared = types.SimpleNamespace(
+        gate_up_proj=types.SimpleNamespace(quant_method=types.SimpleNamespace()),
+        down_proj=types.SimpleNamespace(quant_method=types.SimpleNamespace()),
+    )
+    moe = types.SimpleNamespace(shared_experts=shared, n_logical_experts=2)
+    config = types.SimpleNamespace(
+        parallel_config=types.SimpleNamespace(enable_eplb=False)
+    )
+    holder = ep_mega_moe._MegaExperts(moe, config, "mlp")
+    holder.stash_shared(shared)
+
+    def process(layers, order):
+        steps = (
+            holder.build,
+            shared.gate_up_proj.quant_method.process_weights_after_loading,
+            shared.down_proj.quant_method.process_weights_after_loading,
+        )
+        for i in order:
+            steps[i](layers[i])
+
+    return holder, process
+
+
+@pytest.mark.parametrize(
+    "scale_dtype", [torch.uint8, torch.float8_e8m0fnu, torch.float32]
+)
+@pytest.mark.parametrize("order", [(1, 2, 0), (0, 1, 2), (2, 0, 1)])
+def test_update_refills_mega_moe_in_place(monkeypatch, scale_dtype, order):
+    """An update writes the MegaMoE buffers captured graphs read, whichever of
+    the shared and routed layers finishes loading first, and matches a cold
+    start with the same weights."""
+    holder, process = _mega_holder(monkeypatch)
+    process(_mega_layers(0, scale_dtype), (1, 2, 0))
+    mega = holder.mega
+    ptrs = {n: p.data_ptr() for n, p in mega.named_parameters()}
+    for seed in (1, 2):
+        layers = _mega_layers(seed, scale_dtype)
+        process(layers, order)
+        # the reload copies the processed layer into its emptied parameters
+        assert all(
+            t.numel() == 0
+            for layer in layers
+            for t in vars(layer).values()
+            if isinstance(t, torch.Tensor)
+        )
+    assert holder.mega is mega and not holder.shared
+    # a level 2 sleep may drop exactly the buffers the update rewrites
+    assert {p.data_ptr() for _, p in holder.named_parameters()} == set(ptrs.values())
+    assert {n: p.data_ptr() for n, p in mega.named_parameters()} == ptrs
+    cold, process_cold = _mega_holder(monkeypatch)
+    process_cold(_mega_layers(2, scale_dtype), (1, 2, 0))
+    want = dict(cold.mega.named_parameters())
+    stale = [
+        n
+        for n, p in mega.named_parameters()
+        if not torch.equal(
+            p.flatten().view(torch.uint8), want[n].flatten().view(torch.uint8)
+        )
+    ]
+    assert not stale, f"differ from a cold start: {stale}"
+
+
+def test_mega_moe_model_reloads_layerwise(monkeypatch):
+    """Direct reload views checkpoint layouts back into the stock layers, which
+    MegaMoE emptied: the model must take the layerwise path."""
+    from vllm.model_executor.model_loader.reload import direct
+
+    model = nn.Module()
+    model.mlp = nn.Module()
+    assert direct._module_refusal(model) is None
+    model.mlp.direct_reload_blocker = "MegaMoE experts"
+    assert direct._module_refusal(model) == "MegaMoE experts (mlp)"

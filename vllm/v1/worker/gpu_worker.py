@@ -331,6 +331,10 @@ class Worker(WorkerBase):
 
     def _get_sleep_parameters(self, model: nn.Module) -> dict[str, nn.Parameter]:
         parameters = dict(model.named_parameters())
+        for prefix, module in model.named_modules():
+            # weights the module keeps outside the module tree
+            if detached := getattr(module, "detached_parameters", None):
+                parameters.update((f"{prefix}.{n}", p) for n, p in detached())
         draft = self.get_draft_model()
         if draft is not None:
             shared = {id(parameter) for parameter in parameters.values()}

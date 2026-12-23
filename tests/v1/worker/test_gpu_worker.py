@@ -88,6 +88,19 @@ def test_sleep_preservation_keeps_private_draft_not_shared_target():
     assert worker._discardable_parameters(target) == {_storage(target.weight)}
 
 
+def test_level_2_sleep_discards_weights_outside_the_module_tree():
+    target = torch.nn.Sequential(torch.nn.Linear(2, 2, bias=False))
+    hidden = torch.nn.Parameter(torch.ones(3))
+    target[0].detached_parameters = lambda: [("experts.w", hidden)]
+    worker = object.__new__(gpu_worker.Worker)
+    worker.get_draft_model = lambda: None  # type: ignore[method-assign]
+    worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=[])
+    registered = _storage(target[0].weight)
+    assert worker._discardable_parameters(target) == {registered, _storage(hidden)}
+    worker.model_config.sleep_preserve_parameter_names = ["*.experts.w"]
+    assert worker._discardable_parameters(target) == {registered}
+
+
 @pytest.mark.parametrize("has_shared_draft", [False, True])
 def test_sleep_preservation_allows_empty_draft_but_rejects_target_typo(
     has_shared_draft,

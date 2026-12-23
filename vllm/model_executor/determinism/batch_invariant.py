@@ -9,6 +9,7 @@ import torch
 import torch.distributed as dist
 
 import vllm.envs as envs
+from vllm.logger import init_logger
 from vllm.model_executor.determinism.batch_invariant_configs import (
     _get_descriptor_matmul_config,
     _get_matmul_config,
@@ -19,6 +20,8 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.nccl import pin_nccl_env
 from vllm.utils.platform_utils import num_compute_units
+
+logger = init_logger(__name__)
 
 
 def _matmul_launch_metadata(
@@ -1529,3 +1532,15 @@ def init_batch_invariance():
         torch.backends.cuda.matmul.fp32_precision = "ieee"
         torch.backends.cudnn.conv.fp32_precision = "ieee"
         torch.backends.cudnn.rnn.fp32_precision = "ieee"
+
+        # DeepGEMM's own switch (GEMMs and the DSA indexer logits).
+        from vllm.utils.deep_gemm import _import_deep_gemm
+
+        deep_gemm = _import_deep_gemm()
+        if hasattr(deep_gemm, "use_deterministic_algorithms"):
+            deep_gemm.use_deterministic_algorithms(True)
+        elif deep_gemm is not None:
+            logger.warning(
+                "VLLM_BATCH_INVARIANT: this DeepGEMM has no "
+                "use_deterministic_algorithms; its kernels may not be invariant."
+            )

@@ -682,6 +682,7 @@ class GlmLoopIndexer(DeepseekV32Indexer):
     ) -> None:
         self.separate_wk = (
             fused_prologue
+            and not envs.VLLM_BATCH_INVARIANT  # trainers run the fused GEMM
             and vllm_config.weight_transfer_config is None
             and current_platform.is_device_capability_family(100)
             and vllm_config.parallel_config.tensor_parallel_size == 1
@@ -739,16 +740,6 @@ class GlmLoopIndexer(DeepseekV32Indexer):
             return kw[:, : self.head_dim], kw[:, self.head_dim :]
 
         k = cast(torch.Tensor, self.wk(x))
-        if envs.VLLM_BATCH_INVARIANT:
-            from vllm.model_executor.determinism.batch_invariant import (
-                mm_dtype_batch_invariant,
-            )
-
-            # Keep the FP32 gate and the same dot-product order for every row.
-            return k, mm_dtype_batch_invariant(
-                x, self.weights_proj.weight.T, torch.float32
-            )
-
         from vllm.third_party import deep_gemm
 
         gate = x.new_empty((x.shape[0], self.n_head), dtype=torch.float32)
@@ -892,6 +883,13 @@ class GlmLoopAttention(DeepseekV32Attention):
             and not self._kv_scale_is_pow2
             and self._q_c_kernels is not None
         )
+        if envs.VLLM_BATCH_INVARIANT and not self._batch_invariant_sparse:
+            raise ValueError(
+                "GLM Loop under VLLM_BATCH_INVARIANT needs continuous FP8 KV scales: "
+                "an SM100-family GPU, FLASHMLA_SPARSE with fp8_ds_mla KV, TP1/PP1 "
+                "without context parallelism, HiSparse or KV transfer, the fused "
+                "prologue, and at most 65535 batched tokens."
+            )
         has_indexer = self.indexer is not None and not self.skip_topk
         indexer = cast(GlmLoopIndexer, self.indexer)
         if self._q_c_kernels is not None:

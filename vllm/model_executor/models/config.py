@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Literal, TypeVar
 
 from pydantic import Field
 
+import vllm.envs as envs
 from vllm.config import utils as config_utils
 from vllm.config.diffusion import DiffusionConfig, DiffusionModelOptions
 from vllm.logger import init_logger
@@ -387,6 +388,28 @@ class GlmLoopForCausalLMConfig(VerifyAndUpdateConfig):
             )
         from vllm.models.glm_loop.nvidia.ep_mega_moe import ep_mega_moe_enabled
 
+        if envs.VLLM_BATCH_INVARIANT:
+            ep_mega_moe_enabled(vllm_config)  # raises where MegaMoE cannot run
+            for option, value, wanted in (
+                ("--enable-eplb", parallel_config.enable_eplb, False),
+                (
+                    "--expert-placement-strategy",
+                    parallel_config.expert_placement_strategy,
+                    "linear",
+                ),
+                (
+                    "--attention-config.indexer_logits_dtype",
+                    attention_config.resolve_indexer_logits_dtype("float32"),
+                    "float32",
+                ),
+                (
+                    "--sparse-indexer-topk-backend",
+                    vllm_config.kernel_config.sparse_indexer_topk_backend,
+                    "auto",
+                ),
+            ):
+                if value != wanted:
+                    reject(option, value, f"VLLM_BATCH_INVARIANT needs {wanted!r}")
         # The MegaMoE experts track the shared modules' load over all their
         # slots, which is what one placement for every cycle balances.
         if parallel_config.enable_eplb and not ep_mega_moe_enabled(vllm_config):

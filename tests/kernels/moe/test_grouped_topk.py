@@ -332,6 +332,24 @@ def test_grouped_topk_single_group_large_batch():
 @pytest.mark.skipif(
     not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
 )
+@pytest.mark.parametrize("num_tokens", [1025, 2048, 4100])
+def test_grouped_topk_batch_invariant_rows(monkeypatch, num_tokens: int):
+    """Above 1024 tokens a row keeps the bits it gets in a small batch."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    set_random_seed(0)
+    logits = torch.randn((num_tokens, 256), dtype=torch.float32, device="cuda") * 4
+    bias = torch.randn((256,), dtype=torch.float32, device="cuda")
+    kwargs = dict(scoring_func="sigmoid", renormalize=True, routed_scaling_factor=2.5)
+    values, ids = _run_single_group_topk(logits, bias, 8, **kwargs)
+    for rows in (slice(0, 7), slice(1000, 1030), slice(num_tokens - 1, num_tokens)):
+        alone, alone_ids = _run_single_group_topk(logits[rows], bias, 8, **kwargs)
+        assert torch.equal(ids[rows], alone_ids)
+        assert torch.equal(values[rows], alone)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
+)
 @pytest.mark.parametrize(
     "num_experts,topk,input_dtype,bias_dtype",
     [

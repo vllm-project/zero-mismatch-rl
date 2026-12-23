@@ -146,6 +146,67 @@ def test_ep_mega_moe_error_within_mxfp8(dist_init, seed, fuse_shared, num_tokens
     assert rel(out) <= 1.1 * rel(ideal)
 
 
+@pytest.mark.parametrize("fuse_shared", [False, True])
+def test_ep_mega_moe_rows_are_batch_invariant(dist_init, fuse_shared):
+    """A token keeps its bits whatever it is batched with: across the kernel's
+    BLOCK_M ladder, in another row order and next to padding rows (ids -1)."""
+    from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+        MEGA_MOE_MXFP8,
+    )
+    from vllm.models.glm_loop.nvidia.ep_mega_moe import (
+        _kernel_fuses_shared_expert,
+        _MegaExperts,
+    )
+
+    if fuse_shared and not _kernel_fuses_shared_expert(MEGA_MOE_MXFP8):
+        pytest.skip("DeepGEMM MegaMoE without shared experts")
+    g = torch.Generator(device="cpu").manual_seed(0)
+    (w13, s13), (w2, s2) = _mxfp8(2 * INTER, HIDDEN, g), _mxfp8(HIDDEN, INTER, g)
+    layer = types.SimpleNamespace(
+        w13_weight=torch.nn.Parameter(w13.clone(), requires_grad=False),
+        w2_weight=torch.nn.Parameter(w2.clone(), requires_grad=False),
+        w13_weight_scale_inv=torch.nn.Parameter(s13, requires_grad=False),
+        w2_weight_scale_inv=torch.nn.Parameter(s2, requires_grad=False),
+        top_k=TOP_K,
+    )
+    shared = types.SimpleNamespace(
+        gate_up_proj=_linear(w13[0].clone(), s13[0]),
+        down_proj=_linear(w2[0].clone(), s2[0]),
+    )
+    config = VllmConfig()
+    with set_current_vllm_config(config):
+        moe = types.SimpleNamespace(
+            n_logical_experts=EXPERTS, shared_experts=shared if fuse_shared else None
+        )
+        experts = _MegaExperts(moe, config, f"test.rows{int(fuse_shared)}")
+        if fuse_shared:
+            experts.stash_shared(shared)
+            for linear in (shared.gate_up_proj, shared.down_proj):
+                linear.quant_method.process_weights_after_loading(linear)
+        experts.build(layer)
+    n = 1500
+    x = torch.randn(n, HIDDEN, generator=g).bfloat16().cuda()
+    logits = torch.randn(n, EXPERTS, generator=g).cuda()
+    bias = torch.zeros(EXPERTS).cuda()
+    weights, ids = ops.grouped_topk(logits, 1, 1, TOP_K, True, 2.5, bias, 1, None)
+
+    def run(rows):
+        return experts.mega(x[rows], weights[rows], ids[rows]).clone()
+
+    every = torch.arange(n, device="cuda")
+    want = run(every)
+    for count in (1, 3, 33, 96, 200, 400, 700, 1100):  # each BLOCK_M candidate
+        assert torch.equal(run(every[:count]), want[:count]), count
+    perm = torch.randperm(n, generator=g).cuda()
+    assert torch.equal(run(perm), want[perm])
+    padded_ids, padded_weights = ids.clone(), weights.clone()
+    padded_ids[96:], padded_weights[96:] = -1, 0
+    got = experts.mega(x, padded_weights, padded_ids)
+    assert torch.equal(got[:96], want[:96])
+    x[5, 0] += 1  # the comparison sees a one-value change
+    assert not torch.equal(run(every[:96]), want[:96])
+
+
 E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float64)
 
 
@@ -292,9 +353,13 @@ def test_ep_mega_moe_nvfp4_error_within_nvfp4(dist_init, seed, fuse_shared, num_
         ("deep_gemm_mega_moe", 8, 1, None, ValueError),
     ],
 )
-def test_ep_mega_moe_selection(tmp_path, backend, dp, pcp, block_size, expected):
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_ep_mega_moe_selection(
+    tmp_path, monkeypatch, batch_invariant, backend, dp, pcp, block_size, expected
+):
     """`auto` and `--moe-backend deep_gemm_mega_moe` pick MegaMoE on a DP/PCP +
-    EP instance; an explicit request it cannot serve fails."""
+    EP instance; an explicit request it cannot serve fails, and so does any
+    other backend under VLLM_BATCH_INVARIANT."""
     from vllm.config import KernelConfig, ModelConfig, ParallelConfig
     from vllm.models.glm_loop.nvidia.ep_mega_moe import (
         ep_mega_moe_enabled,
@@ -302,6 +367,7 @@ def test_ep_mega_moe_selection(tmp_path, backend, dp, pcp, block_size, expected)
     )
     from vllm.transformers_utils.configs.glm_loop import GlmLoopConfig
 
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", str(int(batch_invariant)))
     metadata = {"quant_method": "mxfp8"}
     if block_size is not None:
         metadata.update(weight_block_size=block_size, activation_scheme="dynamic")
@@ -319,8 +385,10 @@ def test_ep_mega_moe_selection(tmp_path, backend, dp, pcp, block_size, expected)
         prefill_context_parallel_size=pcp,
         distributed_executor_backend="mp",
     )
-    if expected is ValueError:
+    if expected is ValueError or (batch_invariant and not expected):
         reason = "expert weights" if block_size is None else "expert parallel"
+        if backend == "flashinfer_cutedsl":
+            reason = "VLLM_BATCH_INVARIANT needs"
         with pytest.raises(ValueError, match=reason):
             ep_mega_moe_enabled(config)
         return

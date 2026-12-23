@@ -2486,6 +2486,10 @@ def topk_hash_softplus_sqrt(
     )
 
 
+# Most tokens the CUDA grouped_topk serves with its per-token block kernel.
+GROUPED_TOPK_BLOCK_KERNEL_ROWS = 1024
+
+
 def grouped_topk(
     scores: torch.Tensor,
     num_expert_group: int,
@@ -2534,6 +2538,29 @@ def grouped_topk(
             bias,
             scoring_func,
         )
+    rows = GROUPED_TOPK_BLOCK_KERNEL_ROWS
+    if (
+        envs.VLLM_BATCH_INVARIANT
+        and not torch.compiler.is_compiling()
+        and scores.shape[0] > rows
+    ):
+        # The warp kernel above this count renormalizes in another order.
+        parts = [
+            grouped_topk(
+                scores[first : first + rows],
+                num_expert_group,
+                topk_group,
+                topk,
+                renormalize,
+                routed_scaling_factor,
+                bias,
+                scoring_func,
+                None if is_padding is None else is_padding[first : first + rows],
+            )
+            for first in range(0, scores.shape[0], rows)
+        ]
+        weights, ids = zip(*parts)
+        return torch.cat(weights), torch.cat(ids)
     op = (
         torch.ops.glm_bi_router.grouped_topk
         if _glm_bi_router_library
