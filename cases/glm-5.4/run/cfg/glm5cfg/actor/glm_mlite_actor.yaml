@@ -1,0 +1,29 @@
+# GLM Loop on the verl_mlite plugin engine: runtime-owned fsdp2 optimizer over the LoRA masters.
+defaults:
+  - /optim@optim: megatron
+  - /engine@engine: mlite
+  - actor
+  - _self_
+
+_target_: verl.workers.config.ActorConfig
+strategy: mlite
+engine:
+  model_name: glm_loop
+  impl: vllm
+  ep: 4
+  seed: 808
+  resync_format: checkpoint
+  export_dtype: null
+  load_hf_weights: false
+  attention_backend_override: null
+  impl_cfg:
+    use_thd: true
+    optimizer: fsdp2
+    max_model_len: 8192
+    lora_rank: 32
+    lora_alpha: 64
+    lora_init_seed: 808
+    recompute: true
+    rollout_vocab_size: null  # main.sh sets len(tokenizer): verl masks ids >= it in the rollout logits
+    full_weight: true
+    base_path: null  # the launcher sets the checkpoint W_base
