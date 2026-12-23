@@ -1,0 +1,207 @@
+# yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
+#
+# Every flag below ran on 4x or 8x GB300 with the Inferact/gff `glm` branch.
+
+meta:
+  title: "GLM-5.4"
+  slug: "glm-loop"
+  provider: "GLM (Z-AI)"
+  description: "GLM-5.4 (GLM-5.4-1119-MXFP8 checkpoint): a 754B MoE whose shared decoder region runs twice, with DSA sparse attention, an MTP head and MXFP8 weights. Tuned for one GB300 tray (DEP4)."
+  date_added: 2026-11-11
+  date_updated: 2026-11-14
+  tasks:
+    - text
+  performance_headline: "4x GB300 DEP4: 32K prefill ~10K tok/s/GPU; c1 TPOT 8.7 ms at 32K context (MTP K=2)"
+  related_recipes:
+    - "zai-org/GLM-5.3"
+  default_hardware: gb300
+  hardware:
+    gb300: verified
+
+model:
+  model_id: "zai-org/GLM-5.4-1119-MXFP8"
+  architecture: moe
+  parameter_count: "754B"
+  active_parameters: "42B"
+  context_length: 262144
+  base_args:
+    # Validated context: every benchmark and eval ran at 32K + 2K.
+    - "--max-model-len"
+    - "34816"
+    - "--gpu-memory-utilization"
+    - "0.92"
+  base_env:
+    # Cold start (load, MXFP8 requantization, graph capture) can pass 600 s.
+    VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+  install:
+    pip:
+      command: |
+        # Needs GitHub access to Inferact (FlashMLA and flashinfer-glm).
+        git clone -b glm https://github.com/Inferact/gff.git && cd gff
+        uv venv --python 3.12 && source .venv/bin/activate
+        uv pip install -e . --torch-backend=auto
+      note: "Build from source: FlashMLA carries GLM-5.4 kernels, so precompiled wheels do not work."
+    docker: false
+
+features:
+  spec_decoding:
+    description: "The checkpoint's MTP layer drafts the next tokens."
+    default_mode: mtp
+    modes:
+      mtp:
+        label: "MTP"
+        description: "3 draft tokens: gsm8k acceptance length about 2.9 on DEP4."
+        args:
+          - "--speculative-config"
+          - '{"method":"mtp","num_speculative_tokens":3}'
+
+variants:
+  default:
+    precision: fp8
+    # ceil(781 GB checkpoint × 1.2)
+    vram_minimum_gb: 937
+    supported_hardware: [gb300]
+    description: "MXFP8 checkpoint (E4M3, UE8M0 scales per 1x32), used as stored. DP + EP runs the routed experts on DeepGEMM MegaMoE."
+
+compatible_strategies:
+  - single_node_tp
+  - single_node_dep
+  - multi_node_dep
+
+default_strategy: single_node_dep
+
+presets:
+  gb300_dep4:
+    label: "DEP4"
+    hardware: gb300
+    strategy: single_node_dep
+    workload: "32K-context serving, all concurrencies"
+    default: true
+    description: "Data + expert parallel over one tray, with one API server so requests are placed evenly across ranks."
+    source:
+      href: "https://github.com/Inferact/gff/pull/5"
+      key: "dep4"
+      revision: "0088c3b50e"
+    args:
+      - "--api-server-count"
+      - "1"
+      - "--max-num-seqs"
+      - "64"
+    runbook: |
+      32K in / 1 out: about 10K computed tok/s/GPU at c16–c32. gsm8k 0.915.
+  gb300_dep4_mtp2:
+    label: "DEP4, MTP K=2 (low concurrency)"
+    hardware: gb300
+    strategy: single_node_dep
+    workload: "Latency at c1–c4"
+    description: "Two draft tokens: lowest single-request TPOT."
+    source:
+      href: "https://github.com/Inferact/gff/pull/5"
+      key: "dep4_mtp2"
+      revision: "0088c3b50e"
+    select:
+      features:
+        spec_decoding: mtp
+    args:
+      - "--api-server-count"
+      - "1"
+      - "--max-num-seqs"
+      - "64"
+    json_args:
+      --speculative-config: { num_speculative_tokens: 2 }
+    runbook: |
+      32K in / 1K out: c1 TPOT 8.7 ms (synthetic acceptance length 2.0).
+
+  gb300_dep4_prefill:
+    label: "DEP4 prefill-only (P instance)"
+    hardware: gb300
+    strategy: single_node_dep
+    workload: "Prefill (P) instance of a disaggregated deployment"
+    description: "Experts on DeepGEMM MegaMoE with EPLB. Prefill-only: decode is not tuned."
+    source:
+      href: "https://github.com/Inferact/gff/pull/7"
+      key: "dep4_prefill"
+      revision: "682ba2c51a"
+    args:
+      - "--api-server-count"
+      - "1"
+      - "--max-num-seqs"
+      - "64"
+      - "--moe-backend"
+      - "deep_gemm_mega_moe"
+      - "--enable-eplb"
+      - "--eplb-config"
+      # The default step_interval (3000) never rebalances within a benchmark.
+      - '{"num_redundant_experts":32,"window_size":32,"step_interval":32}'
+    runbook: |
+      32K in / 1 out: about 12.0K / 12.3K computed tok/s/GPU at c16 / c32,
+      11-13% above the DEP4 preset on the same build. Build from the `glm-loop-sprefill`
+      branch until Inferact/gff#7 merges; the server then logs
+      `GLM Loop: routed experts run on DeepGEMM MegaMoE.` at startup.
+
+  gb300_dep8_mega:
+    label: "DEP8 over two trays, MegaMoE"
+    hardware: gb300
+    strategy: multi_node_dep
+    workload: "Colocated prefill + decode, 32K–128K context, c16–c64"
+    description: "Data + expert parallel over 8 GPUs with the routed experts on DeepGEMM MegaMoE, which overlaps expert dispatch and combine with the expert GEMMs. No EPLB: its redundant experts slow decode."
+    select:
+      nodes: 2
+    remove_args: ["--max-model-len"]
+    args:
+      - "--api-server-count"
+      - "1"
+      - "--max-num-seqs"
+      - "64"
+      - "--max-model-len"
+      - "141312"
+      - "--moe-backend"
+      - "deep_gemm_mega_moe"
+    runbook: |
+      8x GB300, MTP K=3 with synthetic acceptance length 2.0, 8K output, mean
+      of 3 runs. Output tok/s, against the same flags without MegaMoE:
+
+      | Input | c1 | c16 | c32 | c64 |
+      |---|---:|---:|---:|---:|
+      | 32K, MegaMoE | 104 | 1025 | 1747 | 2923 |
+      | 32K, TRTLLM-Gen MoE | 98 | 924 | 1542 | 2435 |
+      | 128K, MegaMoE | 93 | 869 | 1357 | 1994 |
+      | 128K, TRTLLM-Gen MoE | 90 | 791 | 1184 | 1663 |
+
+      c64 TPOT 20.0 ms (32K) / 24.6 ms (128K), 17% below TRTLLM-Gen MoE; KV
+      cache 1.91M tokens per GPU (+10%). c1 TTFT is 14-15% higher (2.37 s at
+      32K). Adding EPLB (32 redundant experts) lowered c64 throughput 2-6%.
+      gsm8k (real MTP K=3, 2 runs): 0.911 / 0.913, TRTLLM-Gen MoE 0.911 / 0.918;
+      acceptance length 2.91 vs 2.96.
+
+troubleshooting:
+  - title: "Engine core initialization failed / timed out waiting for the engine"
+    body: "Startup can pass the 600 s default. Keep `VLLM_ENGINE_READY_TIMEOUT_S=3600`."
+  - title: "Could not read from remote repository (Inferact/FlashMLA or Inferact/flashinfer-glm)"
+    body: "Use GitHub credentials with access to the Inferact organization (e.g. `gh auth setup-git`)."
+
+guide: |
+  ## Overview
+
+  **GLM-5.4** (`zai-org/GLM-5.4-1119-MXFP8`) is a 754B-parameter MoE
+  (~42B active) from **Z-AI**: a 28-layer shared region runs twice, so each
+  token passes 106 decoder layers while the weights hold 78. It uses MLA with
+  DSA sparse attention, 256 routed experts (top-8) and one MTP layer.
+  Support lives on the Inferact/gff `glm` branch; DEP4 on one GB300 tray is
+  the tuned layout.
+
+  ## Not supported
+
+  Pipeline, sequence and context parallelism, DBO, HiSparse and speculative
+  methods other than MTP. EPLB works only with MegaMoE (`--moe-backend deep_gemm_mega_moe`).
+
+  ## Benchmarking
+
+  Add `--no-enable-prefix-caching`. Random prompts give MTP little to
+  accept, so decode numbers use synthetic acceptance; accuracy runs use real
+  MTP.
+
+  ## References
+
+  - [Inferact/gff `glm` branch](https://github.com/Inferact/gff/tree/glm)
+  - [Model notes](https://github.com/Inferact/gff/blob/glm/docs/models/glm_loop.md)
