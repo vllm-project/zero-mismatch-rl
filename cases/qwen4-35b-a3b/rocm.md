@@ -13,6 +13,7 @@ Zero-mismatch RL for Qwen4-35B-A3B on AMD Instinct MI355X: the vLLM rollout engi
 | Run-to-run (BI on) | With a per-request sampling seed (`SKYRL_PER_REQUEST_SEED`, off by default), two 10-step RL runs on two different builds of the stack (before and after the kernel-fusion release) are **bitwise identical**: every step's rollout tokens, log-probs, rewards, advantages, loss and grad norm, and the step-10 FP32 master weights |
 | Reload | Direct weight sync into a running engine: every parameter, buffer and derived tensor equal to a cold-started engine (state diff), bit-identical log-probs vs a fresh engine |
 | Hardware | 2 nodes × 8 AMD Instinct MI355X: 4 × mLite trainer + 4 × vLLM TP1 rollout per run |
+| Agentic SWE (BI on) | **40 multi-turn SWE-smith RL steps (up to 50 turns, 32K tokens), `0` bit mismatches on every step**; multi-turn gates `0 / 585,131`; held-out pass@1 `47.9% → 67.7%` (see [Agentic SWE RL](#agentic-swe-rl)) |
 
 ## What was aligned on ROCm
 
@@ -63,6 +64,89 @@ Long uncached prefill is slower, and a paired rocprofv3 trace of `32 × 8K`-toke
 | BF16, BI on | 100 | **0 on every step** | `87.43` (Δ `+2.92 ± 4.79` pp vs BI-on base, not significant) |
 
 After 100 steps with a 4,096-token training cap, responses are ~17-22% shorter at equal or better 16K accuracy; at a 4K cap accuracy rises (BI off `66.2 → 70.1`, BI on `63.7 → 71.7`, MXFP4 `58.6 → 62.5`). Serving the base with MXFP4 experts costs `-1.87 ± 2.91` pp vs BF16 (not significant).
+
+## Agentic SWE RL
+
+A 40-step multi-turn software-engineering RL run on one node (8 × MI355X: 4 × mLite trainer + 4 × vLLM TP1 rollout), with the same engine and trainer settings as above and **`0` rollout/trainer log-prob bit mismatches on every step**. Code: `examples/train/qwen4_rocm_swe` on [`skyrl/qwen4-35b-a3b-rocm`](https://github.com/Inferact/zero-mismatch-rl/tree/skyrl/qwen4-35b-a3b-rocm/examples/train/qwen4_rocm_swe); gates: [`rocm/tests/swe/`](rocm/tests/swe/).
+
+### Setup
+
+| Item | Value |
+|---|---|
+| Tasks | SWE-smith, 19 permissively licensed Python repositories, regenerated and kept only if the gold patch passed 3 / 3 times in a network-free sandbox: `370` tasks (`14-21` per repository); `48` held out (round-robin over repositories), `322` for training |
+| Agent loop | SkyRL `SkyRLGymGenerator`, token-in/token-out (`use_conversation_multi_turn=true`, no custom chat template): the engine's output ids and log-probs are appended verbatim, observations are tokenized once and appended with loss mask `0`; history is never re-tokenized |
+| Protocol | a short THOUGHT plus exactly one bash block per reply (no tool-call parser); output cut to ~4K characters; the episode ends on `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` or on two replies without a bash block; thinking off |
+| Limits | `50` turns, `2,048` new tokens per turn, `32,767` tokens of total context; a reply cut at `2,048` tokens ends the episode with reward `0` (kept in the batch, not dropped) |
+| Reward | `1` iff every FAIL_TO_PASS and PASS_TO_PASS test passes in the agent's own sandbox after the hidden test files are restored |
+| Sandbox | one container per trajectory: no network, 2 CPUs, 8 GB, 512 pids, `180 s` per command; only the generator process can reach the container runtime |
+| Algorithm | GRPO (std-normalized), dual-clip (`0.2 / 0.28`, `c = 10`), token-mean loss, no KL, no entropy loss, lr `1e-6`; `16` tasks × `4` samples per step, `T = 1`, `top_p = 1`, `min_tokens = 0`; 40 steps = 2 epochs; held-out eval (48 × 4) every 10 steps |
+| Seeds | per request, keyed on (phase and step, trajectory, turn), not on arrival order |
+| Trainer | varlen packing at `32,768` tokens per micro-batch; peak `225.5 GiB` per GPU (predicted `223.7`) |
+
+### Multi-turn gates (before the run)
+
+Input: the `192` trajectories (48 tasks × 4) of a base-model probe, up to `29.3K` tokens, `4,016` turns, `585,131` model-written tokens. Only loss-mask-1 tokens are compared.
+
+| Gate | Result |
+|---|---|
+| Trainer == rollout, whole trajectories, at `32,768` tokens per micro-batch and at one sequence per micro-batch | `0 / 585,131` in both |
+| Trainer == rollout, per-turn prefixes | `0 / 63,678` |
+| Engine replay of every turn with its recorded seed, prefix cache off | ids identical on `4,016 / 4,016` turns, `0 / 585,131` log-prob bits |
+| Engine replay, prefix cache on (`3,488` cache-hit turns, `3,179` with a cached prefix over 2,048 tokens, i.e. in the sparse QSA regime) | `4,016 / 4,016` identical, `0 / 585,131` |
+| Decode == prefill (each trajectory rescored as one prefill) | `0 / 585,131` |
+| Full context: 30.7K-token prompt (2 prefill chunks) + 2,017 decoded = 32,767 | engine `0 / 2,017`, trainer `0 / 2,017` |
+| Full context: 1K-token prompt + 31,713 decoded = 32,767 | engine `0 / 31,713`, trainer `0 / 31,713` |
+| Gradient determinism at 16K, 32K, 3 packed sequences and a real 29.3K trajectory | bitwise equal |
+| Same, with the targets of observation tokens perturbed | gradients unchanged |
+| Weight reload into a running engine vs a fresh engine | `0 / 593` |
+
+### Run
+
+`bit_mismatch` was `0` on all 40 steps (step 1 alone compared `300,604` tokens), with no engine preemptions; the run would have aborted on either. Steps typically took `267-465 s`; a typical early step was `~137 s` rollout, `~19 s` trainer log-prob forward, `~137 s` policy update and `5.1 s` weight sync.
+
+The run ran in three segments: steps 1-20; 21-31 (resumed from step 20; it ended when a docker API error while reading a command's output, uncaught, killed the trainer during step 32's rollout); and 31-40 (resumed from step 30, with such errors returned to the agent as an error observation, 3 per trajectory ending it with reward 0; none occurred).
+
+### Results (held-out 48 tasks × 4 samples)
+
+The base model was evaluated with the run's exact eval configuration (50 turns). With a 30-turn limit it scores `24.0%`; with 50 turns, `47.9%`. A second base evaluation with different per-request seeds gives the noise floor: `+0.5` pp, paired 95% CI `[-5.7, +6.8]`, 12 tasks up / 12 down.
+
+| Step | pass@1 | Δ vs base (pp) | paired 95% CI | tasks up / down / tied |
+|---|---|---|---|---|
+| 0 (base) | `47.9%` | — | — | — |
+| 10 | `57.3%` | `+9.4` | `[+2.1, +16.7]` | 22 / 10 / 16 |
+| 20 | `66.2%` | `+18.2` | `[+10.9, +26.0]` | 23 / 2 / 23 |
+| 30 | `66.7%` | `+18.8` | `[+10.4, +27.6]` | 24 / 5 / 19 |
+| 40 | `67.7%` | **`+19.8`** | **`[+12.0, +27.6]`** | 24 / 3 / 21 |
+
+- pass@4 `72.9% → 85.4%`; tasks solved at least once `35 → 41` of 48.
+- Step 20 against the base evaluated with the same seeds as step 20's eval: `+17.7` pp `[+10.4, +25.5]`, 28 tasks up / 5 down, sign test `p = 6.6e-5`.
+- The gain is complete by step 20 (step 20 → 40: `+1.6` pp `[-4.7, +7.8]`). The train-minus-held-out gap was `+8.0 / +9.4 / +8.6 / -3.0` pp at steps 10 / 20 / 30 / 40.
+- **Mostly protocol, not fix quality.** Submits `99 → 148` of 192 episodes, turn overflows `36 → 8`, endings without a command `16 → 2`; the share of submits that were correct stayed at `91% / 93% / 88%` (base / step 20 / step 40). Splitting Δ pass@1 by end reason: step 40 vs base is mix `+22.4` / rate `-2.6`; step 20 vs the seed-matched base, mix `+17.0` / rate `+0.7`.
+
+**SWE-bench Verified, 50-task subset** (seeded, repository-stratified, permissive licenses; 7 tasks replaced by seeded spares because their gold patch needs network access or takes over 30 min on 2 CPUs; official SWE-bench eval script and log parser in the agent's sandbox; gold `50 / 50`, empty patch `0 / 50`; 2 samples per task, same agent configuration):
+
+| | base | step 20 | step 40 |
+|---|---|---|---|
+| pass@1 | `35.0%` | `35.0%` (`+0.0` `[-11, +11]`) | `43.0%` (`+8.0` `[-5, +20]`, `p = 0.25`) |
+| submits (correct) | 39 (35) | 40 (35) | 49 (43) |
+| turn overflows | 32 | 13 | 8 |
+| turn limit reached | 24 | 41 | 34 |
+
+No significant transfer at this sample size. Step 20 traded overflows for turn-limit endings (median episode `29 → 44` turns).
+
+### Reproducibility
+
+Step 31 ran twice from the same step-30 checkpoint with the same seeds. `4 / 64` trajectories were bitwise identical; in the other 60 the first differing token was always an observation token written by the sandbox, with every model token and log-prob bitwise equal up to it (turn 0 never differed). Sources: pytest timings (27), object addresses and ids (13), git commit hashes and other output (20); the commit hashes depend on the sandbox creation time, which fixed git dates (`Q4SWE_GIT_CLEAN=1`) remove. The step's training pass rate was `64.1%` vs `54.7%` in the original, from the environment alone.
+
+The exported step-20 and step-40 checkpoints (BF16 HF) were checked three ways before evaluation: tensors equal to the BF16 cast of the FP32 trainer shards; seeded replay of `32` recorded eval calls (8 beyond 16K context) with identical ids and log-probs; teacher-forced prefill over 4 trajectories (`17.5-27.1K` tokens) equal to the rollout log-probs on every mask-1 token.
+
+### Caveats
+
+- One run, one seed; the run-to-run spread of the learning curve is unknown.
+- Three segments. The second epoch used a fresh seeded shuffle, not the order an uninterrupted run would have drawn; step 31's training data comes from the redo. Every step had `bit_mismatch = 0`.
+- Steps 20-40 are a plateau on held-out tasks; more tasks are probably more useful than more epochs.
+- Most of the gain is the agent operating the harness better; the per-submit success rate did not improve in 40 steps.
+- The Verified subset is small (50 × 2), leans away from network-dependent tasks and shows no significant change.
 
 ## Code branches
 
