@@ -1,0 +1,14 @@
+Commit 1 (upstream ISEEKYAN/Megatron-LM@5f14c7ef6, unmodified): LICENSE and 9 files in deepseek_v41/vllm/.
+Commit 2 (aoshen02, unchanged from ef45e17): the same 9 files patched (mlite_xvendor.patch), xvendor_dispatch.py (new),
+  examples/dsv41_xgen_rocm/run_mlite_full552b_rl.py, examples/dsv41_xgen_rocm/sparse_delta.py.
+Commit 3 (ours):
+  examples/dsv41_xgen_rocm/run_mlite_full552b_rl.py -> run_zm_rl.py   changed: identical to the code that ran
+      (sha256 71dab241...), PLUS one untested hardening: _to_except_layers refuses a non-device `model.to(...)`
+      (UNTESTED on a GPU until the from-scratch check runs it; CPU test only).
+  new: zm_rl_lib.py, zm_dense_route.py, first_hour_checks.py, rollout/make_prompts.py, tools/rope_cr.py,
+       rope/ROPE_SHA256.json, tests/ (12 files), README.md, CHANGED.txt
+  test copies changed for this tree: test_first_hour_v2.py (host idle-check test removed: host scripts not included),
+       test_dense_route.py (rollout-server assertion removed), test_rope_files.py (tools path, skip without tables),
+       test_low_host_mem.py (+ test of the hardening), test_cut_config.py (paths from MLM_ROOT / MODEL_DIR).
+  first_hour_checks.py: one docstring line (a local script name) removed; otherwise identical to the code that ran.
+No mLite source file outside deepseek_v41/vllm/ is changed. AMD fixes are run-time patches in zm_rl_lib.py.
