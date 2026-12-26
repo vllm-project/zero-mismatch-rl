@@ -49,7 +49,7 @@ Median time per step after step 1: 204 s (rollout 96 s, update 85 s, weight sync
 
 ## Known limits
 
-- No evaluation was run. Mean training reward (−1 to 1) is 0.09 over steps 1–10 and 0.33 over steps 91–100,
+- There is no before/after evaluation. Mean training reward (−1 to 1) is 0.09 over steps 1–10 and 0.33 over steps 91–100,
   with large step-to-step noise. Many responses hit the 2,560-token limit.
 - The rollout cost of batch-invariant mode has not been measured against a standard-kernel run.
 - Zero mismatch covers the forward pass. The backward pass has not been checked against an independent
