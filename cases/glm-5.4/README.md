@@ -10,7 +10,7 @@ rollout and the Megatron-LM (mLite) trainer compute bitwise-identical token log-
 |---|---|
 | Rollout | vLLM, DP32/EP32, MXFP8 weights, `fp8_ds_mla` KV cache, MegaMoE, CUDA graphs, `VLLM_BATCH_INVARIANT=1` |
 | Trainer | Megatron-LM (mLite) + verl, DP32/EP32, rank-32 LoRA on attention, dense MLP and MoE experts |
-| Evidence (BI on) | 68 GRPO steps on DAPO-Math-17K, 30,355,941 response tokens compared, 0 different; planned 100 |
+| Evidence (BI on) | 100 GRPO steps on DAPO-Math-17K, 43,214,235 response tokens compared, 0 different |
 | Hardware | 8 nodes × 4 NVIDIA GB200, rollout and training colocated (time-shared) |
 
 Per-step data: [`results/steps.jsonl`](results/steps.jsonl). Flags and commands: [`recipe.md`](recipe.md).
@@ -23,7 +23,7 @@ Per-step data: [`results/steps.jsonl`](results/steps.jsonl). Flags and commands:
   outputs in slot order in FP32. A deployment that cannot run it raises an error.
 - **Router top-k.** `grouped_topk` switches to a kernel with another renormalization order above 1,024
   tokens, so larger batches are split and always use the per-token kernel.
-- **Long sequences.** 85–164 of the 256 sequences in every step are longer than 2,048 tokens, where the
+- **Long sequences.** 51–164 of the 256 sequences in every step are longer than 2,048 tokens, where the
   indexer top-k really selects.
 - **Weight sync.** After each step the LoRA is merged into the FP32 base in the trainer, requantized to
   MXFP8, and sent in full to vLLM over CUDA IPC. MegaMoE buffers are refilled in place, so captured CUDA
@@ -38,16 +38,18 @@ and the trainer's gradient forward, and checks that every response token was com
 |---|---:|---:|---:|
 | First run | 1–60 | 26,817,591 | 0 |
 | Resumed from the step-60 checkpoint | 61–68 | 3,538,350 | 0 |
+| Resumed from the step-68 checkpoint | 69–100 | 12,858,294 | 0 |
+| **Total** | 1–100 | 43,214,235 | 0 |
 
-Both segments were stopped before their configured last step (the first on purpose, the second by its time
-limit). For that reason the verdict's `recipe` (clean exit) and `tokens_no_extra` (no partial next step)
-gates fail for both; every other gate passes.
+The last segment ran to its configured end and passes every gate. The first two were stopped before it (the
+first on purpose, the second by its time limit), so their `recipe` (clean exit) and `tokens_no_extra` (no
+partial next step) gates fail; every other gate passes.
 
-Median time per step after step 1: 205 s (rollout 96 s, update 86 s, weight sync 22 s).
+Median time per step after step 1: 204 s (rollout 96 s, update 85 s, weight sync 22 s).
 
 ## Known limits
 
-- No evaluation was run. Mean training reward (−1 to 1) is 0.09 over steps 1–10 and 0.20 over steps 59–68,
+- There is no before/after evaluation. Mean training reward (−1 to 1) is 0.09 over steps 1–10 and 0.33 over steps 91–100,
   with large step-to-step noise. Many responses hit the 2,560-token limit.
 - The rollout cost of batch-invariant mode has not been measured against a standard-kernel run.
 - Zero mismatch covers the forward pass. The backward pass has not been checked against an independent

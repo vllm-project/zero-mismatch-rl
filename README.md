@@ -41,7 +41,7 @@ training-step throughput of synchronous training.
 | Linear attention (hybrid) | [Nemotron-3.5-Lightning-30B-A3B](cases/nemotron/README.md) | ✅ Supported | Megatron-LM (mLite) + verl + uni-agent | SWE-bench Pro agentic RL, KL = 0 at every step (8 GB200 nodes per run) | 12.5% lower RL rollout throughput |
 | Linear attention (hybrid) + sparse attention | [Kimi-K3.1](cases/kimi-k3.1/README.md) | ✅ Supported | Megatron-LM (mLite) + verl | 100 DAPO steps with LoRA, 0 mismatch at every step; AIME 24/25/26 mean@8 0.451 → 0.664 (16 GB300) | 17% longer RL rollout phase |
 | Linear attention (hybrid) + sparse attention | [Qwen4-35B-A3B](cases/qwen4-35b-a3b/README.md) | ✅ Supported | Megatron-LM (mLite) + SkyRL | 10 DAPO steps (`0 / 682,536` bit mismatches, NVFP4 KV + FP8 indexer + MTP3 + prefix cache + CUDA graphs all on), AIME-2024 pass@4 90.0% → 93.3% (8 GB200) | 7.3% lower RL rollout throughput (`c=32`, 512+2K) |
-| Sparse attention (looped) | [GLM-5.4](cases/glm-5.4/README.md) | ✅ Supported | Megatron-LM (mLite) + verl | 68 GRPO steps with LoRA, 30.4M response tokens, 0 different (32 GB200) | Not measured |
+| Sparse attention (looped) | [GLM-5.4](cases/glm-5.4/README.md) | ✅ Supported | Megatron-LM (mLite) + verl | 100 GRPO steps with LoRA, 43.2M response tokens, 0 different (32 GB200) | Not measured |
 
 Rollout is vLLM for every model.
 
@@ -108,7 +108,7 @@ invariance there.
 - GB200 runs: DeepSeek-V4-Flash 100 RL steps on 32 GPUs; DeepSeek-V4.1-Flash
   every full-model run on 64 GPUs; Nemotron agentic RL on 8 nodes × 4 GPUs;
   Qwen4-35B-A3B DAPO-Math-17K on 2 nodes × 4 GPUs (4× mLite trainer + 4× vLLM TP1 rollout);
-  GLM-5.4 68 RL steps on 8 nodes × 4 GPUs.
+  GLM-5.4 100 RL steps on 8 nodes × 4 GPUs.
 - GB300 runs: Kimi-K3.1 100 RL steps on 4 nodes × 4 GPUs (rollout DP16/EP16,
   actor PP4×EP4); BI-on/off rollout comparison on 4 nodes (rollout 2 × TP8/EP8).
 - H100: DeepSeek-V4-Flash with the `--hardware h100` preset (8 nodes × 8, CP2).
