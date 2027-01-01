@@ -24,6 +24,7 @@ from abc import abstractmethod
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm import envs
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -36,6 +37,7 @@ from vllm.model_executor.layers.fused_moe.experts.lora_experts_mixin import (
     LoRAExpertsMixin,
 )
 from vllm.model_executor.layers.fused_moe.experts.trtllm_bf16_moe import (
+    bi_trtllm_moe_finalize,
     view_as_block_major_k,
 )
 from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
@@ -270,10 +272,12 @@ class _TrtLlmLoRAExpertsBase(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
 
         # ---- Base-model fast path ----
         # When no token in the batch selects a LoRA adapter, skip the LoRA machinery
-        # and run the plain base MoE with do_finalize=True, which writes the finalized
-        # result straight into `output`.
+        # and run the plain base MoE, which writes the finalized result straight into
+        # `output`. In batch-invariant mode it returns the unfinalized output instead:
+        # the reduction must have the FP32 order of _finalize_lora_kernel, because
+        # another batch can hold the same token next to a token with an adapter.
         if self._batch_has_no_lora(lora_context):
-            self.invoke_routed_moe(
+            ret = self.invoke_routed_moe(
                 hidden_states=hidden_states,
                 w1=w1,
                 w2=w2,
@@ -283,6 +287,13 @@ class _TrtLlmLoRAExpertsBase(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 a1q_scale=a1q_scale,
                 output=output,
             )
+            if len(ret) > 1:
+                bi_trtllm_moe_finalize(
+                    ret[0],
+                    ret[1].view(num_tokens, top_k),
+                    ret[2].view(num_tokens, top_k),
+                    out=output,
+                )
             return
 
         # The LoRA tile-config heuristic (try_get_optimal_moe_config) unpacks
@@ -514,6 +525,10 @@ class TrtLlmBf16LoRAExperts(_TrtLlmLoRAExpertsBase):
     """BF16 unquantized trtllm MoE + LoRA."""
 
     @staticmethod
+    def _supports_batch_invariance() -> bool:
+        return True
+
+    @staticmethod
     def _supports_quant_scheme(weight_key, activation_key) -> bool:
         return weight_key is None and activation_key is None
 
@@ -549,7 +564,10 @@ class TrtLlmBf16LoRAExperts(_TrtLlmLoRAExpertsBase):
         # finalize with the W2 LoRA reduction (see _finalize_with_w2_lora).
         # Without a delta (base path), run do_finalize=True and hand flashinfer
         # the caller's buffer via output= so it finalizes in place -- no copy.
-        do_finalize = gemm1_lora_delta is None
+        # Batch-invariant mode never uses FlashInfer's finalize (see apply).
+        do_finalize = gemm1_lora_delta is None and not envs.VLLM_BATCH_INVARIANT
+        # As in TrtLlmBf16Experts: one tuning size for every batch.
+        tune_args = {"tune_max_num_tokens": 16384} if envs.VLLM_BATCH_INVARIANT else {}
         ret = flashinfer.fused_moe.trtllm_bf16_routed_moe(
             topk_ids=topk_ids_and_weights,
             hidden_states=hidden_states,
@@ -567,6 +585,7 @@ class TrtLlmBf16LoRAExperts(_TrtLlmLoRAExpertsBase):
             routing_method_type=self.routing_method_type,
             do_finalize=do_finalize,
             output=output if do_finalize else None,
+            **tune_args,
         )
         if not do_finalize:
             # [gemm2_output, expert_weights, expanded_idx, gemm1_activation]

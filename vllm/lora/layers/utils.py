@@ -108,6 +108,13 @@ def try_get_optimal_moe_lora_config(
     dtype: str | None,
     M: int,
 ) -> dict[str, int | None]:
+    from vllm.lora.ops.triton_ops.utils import (
+        batch_invariant_moe_lora_config,
+        is_batch_invariant,
+    )
+
+    if is_batch_invariant:
+        return batch_invariant_moe_lora_config(op_type, rank)
     # LoRA shrink/expand operates on bf16/fp16 adapters regardless of the
     # base MoE weight's block-wise quantization, so block_shape is omitted
     # from the config lookup — the non-quantized branch in get_default_config
