@@ -188,6 +188,12 @@ def test_rows_do_not_depend_on_the_batch(rank):
         part = apply(experts, weights, x[rows], topk_weights[rows], topk_ids[rows])
         assert torch.equal(part, full[rows]), f"{len(rows)} base tokens"
 
+    # One base-model token alone. A different reduction changes only some tokens.
+    map_tokens(context, [0])
+    for row in base[:200].split(1):
+        part = apply(experts, weights, x[row], topk_weights[row], topk_ids[row])
+        assert torch.equal(part, full[row]), f"base token {int(row)} alone"
+
     # The adapters matter, or the checks above mean little.
     map_tokens(context, [0] * num_tokens)
     plain = apply(experts, weights, x, topk_weights, topk_ids)
