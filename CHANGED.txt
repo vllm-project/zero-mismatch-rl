@@ -1,6 +1,12 @@
+tests/lora/test_trtllm_bf16_lora_batch_invariant.py
+vllm/lora/layers/utils.py
+vllm/lora/ops/triton_ops/fused_moe_lora_op.py
+vllm/lora/ops/triton_ops/utils.py
+vllm/lora/punica_wrapper/punica_gpu.py
 vllm/model_executor/determinism/batch_invariant.py
 vllm/model_executor/determinism/cublaslt_bi_cuda.py
 vllm/model_executor/layers/fused_moe/experts/trtllm_bf16_moe.py
+vllm/model_executor/layers/fused_moe/experts/trtllm_lora_moe.py
 vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
 vllm/model_executor/model_loader/reload/direct.py
 vllm/models/qwen4_exp/common/qsa_indexer.py
